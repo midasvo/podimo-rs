@@ -134,6 +134,36 @@ async fn podcasts_to_rss_renders_expected_structure() {
 }
 
 #[tokio::test]
+async fn a_decimal_duration_still_gets_an_itunes_duration() {
+    let head_cache = stub_head_cache_for(&["ep1", "ep2"], "0", "audio/mpeg").await;
+    let scraper = Client::new();
+
+    let mut payload = fixed_payload();
+    payload["episodes"][0]["audio"]["duration"] = json!(1234.5);
+
+    let rss = podcasts_to_rss(
+        &payload,
+        "podcast-uuid",
+        "nl-NL",
+        false,
+        None,
+        StreamLinks {
+            base_url: "http://proxy.test",
+            format: StreamFormat::Mp3,
+        },
+        &scraper,
+        &head_cache,
+    )
+    .await
+    .expect("render");
+
+    assert!(
+        rss.contains("<itunes:duration>1235</itunes:duration>"),
+        "{rss}"
+    );
+}
+
+#[tokio::test]
 async fn podcasts_to_rss_appends_jpg_fragment_to_extensionless_image_urls() {
     let head_cache = stub_head_cache_for(&["ep1", "ep2"], "0", "audio/mpeg").await;
     let scraper = Client::new();

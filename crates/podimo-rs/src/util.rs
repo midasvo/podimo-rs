@@ -234,9 +234,51 @@ pub(crate) fn parse_bool_loose(s: &str) -> bool {
     )
 }
 
+/// A duration in whole seconds from a JSON value: an integer, a decimal
+/// number (rounded) or a numeric string. `0` for anything else, for
+/// negative numbers and for values that aren't finite.
+pub(crate) fn duration_seconds(value: Option<&serde_json::Value>) -> i64 {
+    let Some(value) = value else { return 0 };
+    if let Some(n) = value.as_i64() {
+        return n.max(0);
+    }
+    let float = match value {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    match float {
+        Some(f) if f.is_finite() && f > 0.0 => f.round() as i64,
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_seconds_accepts_integers_decimals_and_strings() {
+        use serde_json::json;
+        assert_eq!(duration_seconds(Some(&json!(42))), 42);
+        assert_eq!(duration_seconds(Some(&json!(1234.5))), 1235); // f64::round: half away from zero
+        assert_eq!(duration_seconds(Some(&json!(1234.4))), 1234);
+        assert_eq!(duration_seconds(Some(&json!("99"))), 99);
+        assert_eq!(duration_seconds(Some(&json!(" 12.6 "))), 13);
+    }
+
+    #[test]
+    fn duration_seconds_is_zero_for_anything_else() {
+        use serde_json::json;
+        assert_eq!(duration_seconds(Some(&json!(-5))), 0);
+        assert_eq!(duration_seconds(Some(&json!(-0.4))), 0);
+        assert_eq!(duration_seconds(Some(&json!("abc"))), 0);
+        assert_eq!(duration_seconds(Some(&json!("NaN"))), 0);
+        assert_eq!(duration_seconds(Some(&json!("inf"))), 0);
+        assert_eq!(duration_seconds(Some(&json!(null))), 0);
+        assert_eq!(duration_seconds(Some(&json!(true))), 0);
+        assert_eq!(duration_seconds(None), 0);
+    }
 
     #[test]
     fn email_validation_matches_python() {

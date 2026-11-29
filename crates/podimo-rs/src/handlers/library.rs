@@ -540,7 +540,7 @@ fn build_entry(audiobook_id: &str, meta: &Value) -> anyhow::Result<LibraryEntry>
         .or_else(|| collect_names(book.get("authors")))
         .unwrap_or_default();
     let narrators = collect_names(book.get("narrators")).unwrap_or_default();
-    let duration_seconds = book.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+    let duration_seconds = crate::util::duration_seconds(book.get("duration"));
     let publisher = book
         .get("publisherName")
         .and_then(|v| v.as_str())

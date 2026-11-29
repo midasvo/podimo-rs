@@ -228,10 +228,7 @@ pub async fn audiobook_to_rss(
     let year = book
         .and_then(|b| b.get("yearOfBookPublication"))
         .and_then(|v| v.as_i64());
-    let duration = book
-        .and_then(|b| b.get("duration"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let duration = crate::util::duration_seconds(book.and_then(|b| b.get("duration")));
 
     let link = format!("https://open.podimo.com/audiobook/{audiobook_id}");
 
@@ -516,10 +513,7 @@ fn extract_audio_url(episode: &Value) -> (Option<String>, i64) {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
-    let duration = audio
-        .and_then(|a| a.get("duration"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let duration = crate::util::duration_seconds(audio.and_then(|a| a.get("duration")));
 
     if let Some(url) = url {
         return (Some(url), duration);
@@ -532,7 +526,7 @@ fn extract_audio_url(episode: &Value) -> (Option<String>, i64) {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        let duration = stream.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+        let duration = crate::util::duration_seconds(stream.get("duration"));
         return (url, duration);
     }
     (None, 0)
@@ -597,6 +591,16 @@ mod tests {
         let ep = json!({
             "audio": null,
             "streamMedia": {"url": hls, "duration": 60},
+        });
+        assert_eq!(extract_audio_url(&ep), (Some(hls.into()), 60));
+    }
+
+    #[test]
+    fn extract_audio_url_rounds_a_decimal_duration() {
+        let hls = "https://media-cdn-episodes.podimo.com/ep/ep.m3u8?sig=x";
+        let ep = json!({
+            "audio": null,
+            "streamMedia": {"url": hls, "duration": 60.4},
         });
         assert_eq!(extract_audio_url(&ep), (Some(hls.into()), 60));
     }
