@@ -9,7 +9,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use podimo_rs::cache::{HeadInfo, TtlCache};
-use podimo_rs::podimo::hls::StreamFormat;
+use podimo_rs::podimo::hls::{SourceIndex, StreamFormat};
 use podimo_rs::podimo::rss::{
     audiobook_to_rss, podcasts_to_rss, podcasts_to_rss_with_budget, StreamLinks,
 };
@@ -91,6 +91,7 @@ async fn podcasts_to_rss_renders_expected_structure() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -150,6 +151,7 @@ async fn a_decimal_duration_still_gets_an_itunes_duration() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -183,6 +185,7 @@ async fn podcasts_to_rss_appends_jpg_fragment_to_extensionless_image_urls() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -220,6 +223,7 @@ async fn podcasts_to_rss_preserves_existing_jpg_extension() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -247,6 +251,7 @@ async fn podcasts_to_rss_limits_to_n_newest_episodes() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -274,6 +279,7 @@ async fn podcasts_to_rss_limit_larger_than_episode_count_is_noop() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -298,6 +304,7 @@ async fn podcasts_to_rss_sets_itunes_block_when_public_feeds_disabled() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -318,6 +325,7 @@ async fn podcasts_to_rss_sets_itunes_block_when_public_feeds_disabled() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -446,6 +454,7 @@ async fn podcasts_to_rss_routes_hls_episodes_through_stream_proxy() {
     let head_cache: TtlCache<HeadInfo> =
         TtlCache::new("head_hls_test", None, Duration::from_secs(60)).await;
     let scraper = Client::new();
+    let sources = SourceIndex::new();
 
     let mut payload = fixed_payload();
     let episodes = payload["episodes"].as_array_mut().unwrap();
@@ -465,12 +474,22 @@ async fn podcasts_to_rss_routes_hls_episodes_through_stream_proxy() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &sources,
         },
         &scraper,
         &head_cache,
     )
     .await
     .expect("render");
+
+    // The playlist URL is remembered, so an older signature of it can be
+    // served through this one.
+    let older =
+        reqwest::Url::parse("https://media-cdn-episodes.podimo.com/ep1/ep1.m3u8?old=1").unwrap();
+    assert_eq!(
+        sources.newest(&older).unwrap().as_str(),
+        "https://media-cdn-episodes.podimo.com/ep1/ep1.m3u8?u=x&KeyName=k&Signature=s"
+    );
 
     let token = URL_SAFE_NO_PAD
         .encode("https://media-cdn-episodes.podimo.com/ep1/ep1.m3u8?u=x&KeyName=k&Signature=s");
@@ -496,6 +515,7 @@ async fn podcasts_to_rss_routes_hls_episodes_through_stream_proxy() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::M4a,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -526,6 +546,7 @@ async fn podcasts_to_rss_renders_rfc822_pub_date_from_publish_datetime() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -557,6 +578,7 @@ async fn podcasts_to_rss_falls_back_to_datetime_when_publish_datetime_unparseabl
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -588,6 +610,7 @@ async fn podcasts_to_rss_omits_pub_date_when_both_timestamps_unparseable() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -619,6 +642,7 @@ async fn podcasts_to_rss_strips_xml_forbidden_control_characters() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -652,6 +676,7 @@ async fn podcasts_to_rss_keeps_tab_and_newline_in_description() {
         StreamLinks {
             base_url: "http://proxy.test",
             format: StreamFormat::Mp3,
+            sources: &SourceIndex::new(),
         },
         &scraper,
         &head_cache,
@@ -729,6 +754,7 @@ async fn render_with_budget(
             StreamLinks {
                 base_url: "http://proxy.test",
                 format: StreamFormat::Mp3,
+                sources: &SourceIndex::new(),
             },
             &scraper,
             head_cache,

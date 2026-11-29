@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::cache::{HeadInfo, Hit, TtlCache};
 use crate::podimo::head::{unknown_head_info, url_head_info};
-use crate::podimo::hls::{is_hls_url, stream_enclosure_url, StreamFormat};
+use crate::podimo::hls::{is_hls_url, stream_enclosure_url, SourceIndex, StreamFormat};
 use crate::util::jpg_fragment;
 
 const ITUNES_NS: &str = "http://www.itunes.com/dtds/podcast-1.0.dtd";
@@ -29,6 +29,8 @@ const HEAD_PROBE_BUDGET: Duration = Duration::from_secs(20);
 pub struct StreamLinks<'a> {
     pub base_url: &'a str,
     pub format: StreamFormat,
+    /// Told about every signed playlist URL a feed links to.
+    pub sources: &'a SourceIndex,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -451,6 +453,7 @@ async fn build_item(
         // HLS playlists are useless to podcatchers; point at our own
         // MP3/M4A stream instead. Its size isn't known up front, and 0 is the
         // conventional "unknown" enclosure length.
+        stream_links.sources.remember(&audio_url);
         EnclosureBuilder::default()
             .url(stream_enclosure_url(
                 stream_links.base_url,

@@ -10,6 +10,7 @@ use crate::cache::Caches;
 use crate::config::Config;
 use crate::episode_files::EpisodeFiles;
 use crate::library::Library;
+use crate::podimo::hls::SourceIndex;
 use crate::templates::Templates;
 
 #[derive(Clone)]
@@ -27,6 +28,8 @@ pub struct AppState {
     /// requests with 404 when this is `None`. Public so integration tests can
     /// seed entries directly without driving the HTTP `/library/add` flow.
     pub library: Option<Library>,
+    /// Newest signed playlist URL per episode source (see `hls::SourceIndex`).
+    pub(crate) sources: SourceIndex,
 }
 
 impl AppState {
@@ -53,10 +56,9 @@ impl AppState {
             // error may carry the URL too, hence `without_url`.
             match reqwest::Proxy::https(proxy) {
                 Ok(p) => builder = builder.proxy(p),
-                Err(err) => anyhow::bail!(
-                    "HTTP_PROXY is not a valid proxy URL: {}",
-                    err.without_url()
-                ),
+                Err(err) => {
+                    anyhow::bail!("HTTP_PROXY is not a valid proxy URL: {}", err.without_url())
+                }
             }
         }
         let scraper = builder.build()?;
@@ -90,6 +92,7 @@ impl AppState {
             templates: Templates::new(),
             episode_files,
             library,
+            sources: SourceIndex::new(),
         })
     }
 }

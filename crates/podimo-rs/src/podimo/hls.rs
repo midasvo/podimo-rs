@@ -240,6 +240,65 @@ pub fn source_key(src: &Url) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// The `Expires` of a signed URL, in unix seconds, if it has a numeric one.
+/// Google Cloud CDN style signatures carry it as a query parameter.
+pub fn signature_expiry(src: &Url) -> Option<u64> {
+    src.query_pairs()
+        .find(|(name, _)| name.eq_ignore_ascii_case("expires"))
+        .and_then(|(_, value)| value.parse().ok())
+}
+
+/// `signature expired 120 s ago` or `signature valid for another 120 s` at
+/// unix time `now`, or `None` when `src` has no expiry. Only a number of
+/// seconds, never any part of the query string, so it is safe to log.
+pub fn signature_status(src: &Url, now: u64) -> Option<String> {
+    let expires = signature_expiry(src)?;
+    Some(if expires <= now {
+        format!("signature expired {} s ago", now - expires)
+    } else {
+        format!("signature valid for another {} s", expires - now)
+    })
+}
+
+/// The most recently seen signed playlist URL for each [`source_key`], so an
+/// enclosure link with an old signature can be served through a newer one.
+/// In memory only.
+#[derive(Clone, Debug)]
+pub struct SourceIndex(moka::sync::Cache<String, String>);
+
+impl Default for SourceIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SourceIndex {
+    pub fn new() -> Self {
+        Self(
+            moka::sync::Cache::builder()
+                .max_capacity(100_000)
+                .time_to_live(Duration::from_secs(7 * 24 * 3600))
+                .build(),
+        )
+    }
+
+    /// Remember `signed_url` as the newest for its playlist. Anything that
+    /// doesn't pass [`validate_source`] is ignored.
+    pub fn remember(&self, signed_url: &str) {
+        if let Ok(url) = validate_source(signed_url) {
+            self.0.insert(source_key(&url), signed_url.to_string());
+        }
+    }
+
+    /// The newest signed URL remembered for the playlist behind `src`. It is
+    /// validated again and must have the same [`source_key`] as `src`.
+    pub fn newest(&self, src: &Url) -> Option<Url> {
+        let key = source_key(src);
+        let url = validate_source(&self.0.get(&key)?).ok()?;
+        (source_key(&url) == key).then_some(url)
+    }
+}
+
 /// Fetch the playlist at `src` and return the segment URLs of its
 /// highest-bandwidth variant (or of `src` itself if it's a media playlist).
 pub async fn resolve_segments(client: &Client, src: &Url) -> Result<Vec<Url>, HlsError> {
@@ -1444,6 +1503,60 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = remux_m4a(garbage(), &dir.path().join("episode.m4a")).await;
         assert!(matches!(err, Err(HlsError::Transcode(_))), "m4a: {err:?}");
+    }
+
+    #[test]
+    fn signature_expiry_reads_the_expires_parameter() {
+        let url = |q: &str| Url::parse(&format!("https://cdn.podimo.com/a/a.m3u8{q}")).unwrap();
+        assert_eq!(
+            signature_expiry(&url("?Expires=1700000000&KeyName=k")),
+            Some(1700000000)
+        );
+        assert_eq!(signature_expiry(&url("?a=b&expires=5")), Some(5));
+        assert_eq!(signature_expiry(&url("?Expires=soon")), None);
+        assert_eq!(signature_expiry(&url("")), None);
+        let u = url("?Expires=1000&Signature=secret");
+        assert_eq!(
+            signature_status(&u, 1100).as_deref(),
+            Some("signature expired 100 s ago")
+        );
+        assert_eq!(
+            signature_status(&u, 900).as_deref(),
+            Some("signature valid for another 100 s")
+        );
+        assert_eq!(signature_status(&url(""), 900), None);
+    }
+
+    #[test]
+    fn source_index_returns_the_newest_url_for_the_same_playlist() {
+        let index = SourceIndex::new();
+        let old = Url::parse("https://cdn.podimo.com/ep/a.m3u8?Expires=1&Signature=old").unwrap();
+        assert_eq!(index.newest(&old), None);
+        index.remember("https://cdn.podimo.com/ep/a.m3u8?Expires=1&Signature=old");
+        index.remember("https://cdn.podimo.com/ep/a.m3u8?Expires=2&Signature=new");
+        assert_eq!(
+            index.newest(&old).unwrap().as_str(),
+            "https://cdn.podimo.com/ep/a.m3u8?Expires=2&Signature=new"
+        );
+        let other_path = Url::parse("https://cdn.podimo.com/ep/b.m3u8?Expires=1").unwrap();
+        assert_eq!(index.newest(&other_path), None);
+        let other_host = Url::parse("https://other.podimo.com/ep/a.m3u8?Expires=1").unwrap();
+        assert_eq!(index.newest(&other_host), None);
+    }
+
+    #[test]
+    fn source_index_never_stores_foreign_urls() {
+        let index = SourceIndex::new();
+        for bad in [
+            "https://evil.example/ep/a.m3u8?s=1",
+            "http://cdn.podimo.com/ep/a.m3u8?s=1",
+            "https://cdn.podimo.com/ep/a.mp3?s=1",
+            "nonsense",
+        ] {
+            index.remember(bad);
+        }
+        index.0.run_pending_tasks();
+        assert_eq!(index.0.iter().count(), 0);
     }
 
     #[test]

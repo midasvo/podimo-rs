@@ -83,6 +83,7 @@ async fn serve(
     let stream_links = StreamLinks {
         base_url: &stream_base_url,
         format: state.config.stream_format,
+        sources: &state.sources,
     };
     match crate::podimo::rss::podcasts_to_rss(
         &payload,

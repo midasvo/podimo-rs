@@ -109,7 +109,12 @@ of ~10 s MPEG-TS segments with AAC-LC. There is no progressive file upstream.
   `PODIMO_HOSTNAME`), falling back to `PODIMO_PROTOCOL://PODIMO_HOSTNAME`.
   In-cluster clients thus get `http://podimo/…` and proxied ones the public
   host. `STREAM_LINKS_FROM_REQUEST=false` always uses the configured address,
-  for proxies that rewrite `Host`.
+  for proxies that rewrite `Host`. Every feed render also records each
+  playlist URL in `hls::SourceIndex` (in memory, newest per `source_key`), and
+  `/stream` fetches through the newest one for the same host and path. A link
+  whose signature has expired keeps working while the feed is still being
+  refreshed here; the block list still checks the URL from the request. A
+  failed fetch logs how long ago the signature expired (seconds only).
 - `/stream` has no auth, since the signed URL is the credential, but only
   accepts https `.m3u8` URLs on `*.podimo.com`. The variant and segment URLs
   in the playlists, and any redirect target, must be https on `*.podimo.com`

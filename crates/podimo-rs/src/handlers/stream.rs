@@ -84,6 +84,7 @@ async fn serve_m4a(state: &AppState, episode_id: &str, src: &str, request: Reque
         Ok(src) => src,
         Err(err) => return AppError::BadRequest(err.to_string()).into_response(),
     };
+    let src = effective_source(&state.sources, src);
     let key = format!("{}.m4a", hls::source_key(&src));
     let file = match state.episode_files.get(&key) {
         Some(file) => file,
@@ -117,6 +118,7 @@ async fn prepare_m4a(
 ) -> Result<Arc<EpisodeFile>, Response> {
     let client = state.scraper.clone();
     let id = episode_id.to_string();
+    let log_src = src.clone();
     let prepare = move |dest: std::path::PathBuf| async move {
         let started = Instant::now();
         let segments = hls::resolve_segments(&client, &src).await?;
@@ -137,7 +139,7 @@ async fn prepare_m4a(
         .map_err(|err| match *err {
             HlsError::Busy => start_failed(episode_id, HlsError::Busy),
             HlsError::Rejected { .. } | HlsError::Upstream(_) | HlsError::Unsupported(_) => {
-                upstream_failed(episode_id, &err)
+                upstream_failed(episode_id, &log_src, &err)
             }
             _ => AppError::Internal(format!("stream {episode_id}: {err}")).into_response(),
         })
@@ -248,8 +250,12 @@ fn check_episode_id(id: &str) -> Result<(), Response> {
 /// The response when the audio can't be fetched from Podimo before any
 /// byte went out: 404 when Podimo refused the link for good (an expired
 /// signature), 503 for anything a retry might fix.
-fn upstream_failed(episode_id: &str, err: &HlsError) -> Response {
-    tracing::warn!(target: "podimo::stream", "stream {episode_id}: {err}");
+fn upstream_failed(episode_id: &str, src: &Url, err: &HlsError) -> Response {
+    // Only the expiry as a number of seconds: the query string is a credential.
+    let expiry = hls::signature_status(src, unix_now())
+        .map(|status| format!(" ({status})"))
+        .unwrap_or_default();
+    tracing::warn!(target: "podimo::stream", "stream {episode_id}: {err}{expiry}");
     match err {
         HlsError::Rejected { status, .. } => (
             StatusCode::NOT_FOUND,
@@ -263,14 +269,28 @@ fn upstream_failed(episode_id: &str, err: &HlsError) -> Response {
     }
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `src` itself, or the newest signed URL known for the same playlist: an
+/// old link keeps working once a feed has been rendered with a new signature.
+/// Only for fetching; the block list and the file store key use the original.
+fn effective_source(index: &hls::SourceIndex, src: Url) -> Url {
+    index.newest(&src).unwrap_or(src)
+}
+
 /// Vet `src` and fetch its playlists down to the segment list.
 #[allow(clippy::result_large_err)]
 async fn resolve(state: &AppState, episode_id: &str, src: &str) -> Result<Vec<Url>, Response> {
     let src = hls::validate_source(src)
         .map_err(|err| AppError::BadRequest(err.to_string()).into_response())?;
+    let src = effective_source(&state.sources, src);
     let segments = hls::resolve_segments(&state.scraper, &src)
         .await
-        .map_err(|err| upstream_failed(episode_id, &err))?;
+        .map_err(|err| upstream_failed(episode_id, &src, &err))?;
     tracing::info!(target: "podimo::stream", "stream {episode_id}: resolved {} segments", segments.len());
     Ok(segments)
 }
@@ -379,13 +399,31 @@ mod tests {
 
     const EPISODE: &str = "71672e78-7a1a-4725-9f89-c3def125e22f";
 
+    fn src() -> Url {
+        Url::parse("https://cdn.podimo.com/ep/a.m3u8?Expires=1&Signature=s").unwrap()
+    }
+
+    #[test]
+    fn effective_source_prefers_the_newest_signature_of_the_same_playlist() {
+        let index = hls::SourceIndex::new();
+        let old = src();
+        assert_eq!(effective_source(&index, old.clone()), old);
+        index.remember("https://cdn.podimo.com/ep/a.m3u8?Expires=9&Signature=new");
+        assert_eq!(
+            effective_source(&index, old).as_str(),
+            "https://cdn.podimo.com/ep/a.m3u8?Expires=9&Signature=new"
+        );
+        let other = Url::parse("https://cdn.podimo.com/ep/b.m3u8?Expires=1").unwrap();
+        assert_eq!(effective_source(&index, other.clone()), other);
+    }
+
     #[tokio::test]
     async fn upstream_failed_tells_refused_links_from_outages() {
         let rejected = HlsError::Rejected {
             status: 403,
             location: "cdn.podimo.com/seg.ts".into(),
         };
-        let response = upstream_failed(EPISODE, &rejected);
+        let response = upstream_failed(EPISODE, &src(), &rejected);
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -396,7 +434,7 @@ mod tests {
             "{body}"
         );
 
-        let response = upstream_failed(EPISODE, &HlsError::Upstream("boom".into()));
+        let response = upstream_failed(EPISODE, &src(), &HlsError::Upstream("boom".into()));
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
