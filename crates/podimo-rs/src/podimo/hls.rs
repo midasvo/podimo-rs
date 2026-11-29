@@ -338,6 +338,11 @@ fn aac_stream_with_timeout(
                 joined.map_err(|err| HlsError::Upstream(format!("segment task: {err}")))??;
             let mut out = Vec::with_capacity(segment.len());
             demuxer.push(&segment, &mut out)?;
+            // A segment is about 10 s of audio: an empty one would leave a
+            // silent gap in a file that looks complete.
+            if out.is_empty() {
+                return Err(HlsError::Demux("segment without audio"));
+            }
             Ok(Bytes::from(out))
         })
 }
@@ -543,18 +548,33 @@ async fn read_tail(mut stream: impl AsyncRead + Unpin) -> String {
 }
 
 async fn fetch_text(client: &Client, url: &Url) -> Result<String, HlsError> {
-    let bytes = fetch_bytes(client, url, FETCH_TIMEOUT).await?;
+    let bytes = fetch_bytes(client, url, FETCH_TIMEOUT, |_| Ok(())).await?;
     String::from_utf8(bytes.to_vec())
         .map_err(|_| HlsError::Unsupported("playlist is not UTF-8".into()))
 }
 
+/// A segment body that can't be a whole MPEG-TS segment (empty, or cut off
+/// in the middle of a packet) counts as a failed attempt and is fetched again.
 async fn fetch_segment(client: &Client, url: &Url, timeout: Duration) -> Result<Bytes, HlsError> {
-    fetch_bytes(client, url, timeout).await
+    fetch_bytes(client, url, timeout, |body| {
+        if body.is_empty() || body.len() % TS_PACKET_LEN != 0 {
+            Err(format!("truncated segment ({} bytes)", body.len()))
+        } else {
+            Ok(())
+        }
+    })
+    .await
 }
 
 /// GET `url` with up to `SEGMENT_RETRIES` attempts. A 4xx other than 408 and
 /// 429 fails at once as `Rejected`, since the same URL gets the same answer.
-async fn fetch_bytes(client: &Client, url: &Url, timeout: Duration) -> Result<Bytes, HlsError> {
+/// `check` vets a body that came through: an `Err` is a failed attempt.
+async fn fetch_bytes(
+    client: &Client,
+    url: &Url,
+    timeout: Duration,
+    check: fn(&Bytes) -> Result<(), String>,
+) -> Result<Bytes, HlsError> {
     let mut last_err = None;
     for attempt in 0..SEGMENT_RETRIES {
         if attempt > 0 {
@@ -581,18 +601,19 @@ async fn fetch_bytes(client: &Client, url: &Url, timeout: Duration) -> Result<By
             }
             Err(err) => Err(err),
         };
-        match result {
-            Ok(bytes) => return Ok(bytes),
-            Err(err) => {
-                let msg = describe(err);
-                tracing::warn!(
-                    target: "podimo::hls",
-                    "fetch failed (attempt {}/{SEGMENT_RETRIES}): {msg}",
-                    attempt + 1,
-                );
-                last_err = Some(msg);
-            }
-        }
+        let failure = match result {
+            Ok(bytes) => match check(&bytes) {
+                Ok(()) => return Ok(bytes),
+                Err(msg) => msg,
+            },
+            Err(err) => describe(err),
+        };
+        tracing::warn!(
+            target: "podimo::hls",
+            "fetch failed (attempt {}/{SEGMENT_RETRIES}): {failure}",
+            attempt + 1,
+        );
+        last_err = Some(failure);
     }
     Err(HlsError::Upstream(
         last_err.expect("loop ran at least once"),
@@ -648,8 +669,9 @@ pub struct TsDemuxer {
 }
 
 impl TsDemuxer {
-    /// Append the AAC payload carried in `data` (one or more whole TS
-    /// packets) to `out`.
+    /// Append the AAC payload carried in `data` to `out`. Expects whole TS
+    /// packets: a trailing partial packet is ignored, so the caller checks
+    /// the length (`fetch_segment` does).
     pub fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), HlsError> {
         for packet in data.as_chunks::<TS_PACKET_LEN>().0 {
             if packet[0] != TS_SYNC_BYTE {
@@ -938,7 +960,8 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(path("/seg.ts"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"#EXTM3U\n".to_vec()))
+            // One whole TS packet long, so `fetch_segment` accepts it.
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'#'; TS_PACKET_LEN]))
             .mount(&server)
             .await;
         let client = Client::new();
@@ -1026,6 +1049,97 @@ mod tests {
         let text = err.to_string();
         assert!(!text.contains("SECRET"), "{text}");
         assert!(text.contains("/p"), "{text}");
+    }
+
+    /// Mock server whose `/seg.ts` answers `first` to the first request and
+    /// `rest` to every later one.
+    async fn segment_server(first: Vec<u8>, rest: Vec<u8>) -> (wiremock::MockServer, Url) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
+
+        struct Bodies(AtomicUsize, Vec<u8>, Vec<u8>);
+        impl Respond for Bodies {
+            fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+                let body = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    &self.1
+                } else {
+                    &self.2
+                };
+                ResponseTemplate::new(200).set_body_bytes(body.clone())
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(path("/seg.ts"))
+            .respond_with(Bodies(AtomicUsize::new(0), first, rest))
+            .mount(&server)
+            .await;
+        let url = Url::parse(&format!("{}/seg.ts", server.uri())).unwrap();
+        (server, url)
+    }
+
+    fn valid_segment() -> Vec<u8> {
+        [pat(), pmt(STREAM_TYPE_ADTS_AAC), pes_start(&[1, 2, 3])].concat()
+    }
+
+    #[tokio::test]
+    async fn a_truncated_segment_is_fetched_again() {
+        let whole = valid_segment();
+        let cut = whole[..whole.len() - 50].to_vec();
+        let (server, url) = segment_server(cut, whole.clone()).await;
+        let got = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), whole);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_segment_that_stays_truncated_fails() {
+        let whole = valid_segment();
+        let cut = whole[..whole.len() - 50].to_vec();
+        let (server, url) = segment_server(cut.clone(), cut).await;
+        let err = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, HlsError::Upstream(msg) if msg.contains("truncated segment")),
+            "{err}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_empty_segment_fails() {
+        let (_server, url) = segment_server(Vec::new(), Vec::new()).await;
+        let err = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlsError::Upstream(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_segment_without_audio_fails_the_stream() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let no_audio = [pat(), pmt(STREAM_TYPE_ADTS_AAC)].concat();
+        let mut segments = Vec::new();
+        for (name, body) in [("a", valid_segment()), ("b", no_audio)] {
+            let seg_path = format!("/{name}.ts");
+            Mock::given(path(seg_path.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .mount(&server)
+                .await;
+            segments.push(Url::parse(&format!("{}{seg_path}", server.uri())).unwrap());
+        }
+        let stream =
+            aac_stream_with_timeout(Client::new(), segments, SEGMENT_PREFETCH, FETCH_TIMEOUT);
+        let mut stream = std::pin::pin!(stream);
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), [1, 2, 3]);
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(err, HlsError::Demux(_)), "{err}");
     }
 
     #[tokio::test]
