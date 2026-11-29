@@ -153,8 +153,11 @@ of ~10 s MPEG-TS segments with AAC-LC. There is no progressive file upstream.
 - The library (`ENABLE_LIBRARY=true`, requires `LOCAL_CREDENTIALS=true`)
   downloads books to `LIBRARY_DIR/<Author>/<Title>/` in Audiobookshelf's
   layout: `<Title>.mp3`, `cover.jpg`, `metadata.json`, plus our
-  `podimo-state.json`. Downloads interrupted by a restart come back as failed
-  and can be retried from `/library`. It never overwrites or deletes files it
+  `podimo-state.json`. A dropped connection is resumed with a `Range` request
+  on a newly signed URL (starting over if the server answers 200), and fails
+  after 5 attempts in a row without new bytes; an error status fails at once.
+  Downloads interrupted by a restart come back as failed and can be retried
+  from `/library`. It never overwrites or deletes files it
   didn't create. It logs in with `PODIMO_REGION` / `PODIMO_LOCALE`, takes a
   bare UUID on its form as an audiobook, and cuts directory and file names to
   200 bytes (not characters) on a character boundary.

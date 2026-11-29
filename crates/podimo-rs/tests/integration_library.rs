@@ -4,12 +4,15 @@
 //! the few that need Podimo's API get a wiremock stand-in.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use podimo_rs::library::{LibraryEntry, Status};
 use podimo_rs::{app, config::Config, AppState};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -846,4 +849,160 @@ async fn only_two_books_download_at_once() {
     }
     assert!(saw_queued, "no entry was ever seen waiting in Queued");
     handle.abort();
+}
+
+/// An audio body big enough to arrive in several chunks, with no repeats that
+/// could hide bytes written at the wrong offset.
+fn audio_body() -> Vec<u8> {
+    (0..200_000u32).map(|i| (i % 251) as u8).collect()
+}
+
+/// Serves `body` in two halves: the first connection gets the headers for the
+/// whole body but only the first half and is then closed; later connections
+/// must ask for the rest with a Range header and get a 206, or, without
+/// `range_support`, a 200 with the whole body. Returns the address and a
+/// count of the connections served.
+async fn flaky_audio_server(body: Vec<u8>, range_support: bool) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&connections);
+    tokio::spawn(async move {
+        let len = body.len();
+        let half = len / 2;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = socket.read(&mut buf).await.unwrap();
+                assert!(read > 0, "client closed before sending a request");
+                request.extend_from_slice(&buf[..read]);
+            }
+            let request = String::from_utf8_lossy(&request).to_lowercase();
+            let full =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+            if n == 0 {
+                assert!(!request.contains("range:"), "{request}");
+                let head = full;
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&body[..half]).await.unwrap();
+            } else {
+                assert!(
+                    request.contains(&format!("range: bytes={half}-")),
+                    "{request}"
+                );
+                if range_support {
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {half}-{}/{len}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        len - 1,
+                        len - half
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(&body[half..]).await.unwrap();
+                } else {
+                    socket.write_all(full.as_bytes()).await.unwrap();
+                    socket.write_all(&body).await.unwrap();
+                }
+            }
+            let _ = socket.shutdown().await;
+        }
+    });
+    (addr, connections)
+}
+
+/// Boots the app against a GraphQL mock whose audio URL is `audio_url`, seeds
+/// a `Failed` entry and retries it. Returns the settled entry.
+async fn retry_download_from(audio_url: String, server: &MockServer) -> (LibraryEntry, AppState) {
+    install_graphql_mock(server, audio_url).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    std::mem::forget(tmp);
+    let config = make_test_config_with_graphql_url(dir, format!("{}/graphql", server.uri()));
+    let (addr, handle, state) = boot_with_config(config).await;
+
+    let library = state.library.as_ref().unwrap();
+    let id = "b0000000-0000-0000-0000-000000000001";
+    library.add(sample(id, Status::Failed)).await.unwrap();
+    let resp = http_client()
+        .post(format!("http://{addr}/library/{id}/retry"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "redirect should resolve to /library");
+    let entry = wait_until_settled(library, id).await;
+    handle.abort();
+    (entry, state)
+}
+
+#[tokio::test]
+async fn an_interrupted_download_resumes_where_it_stopped() {
+    let body = audio_body();
+    let (audio, connections) = flaky_audio_server(body.clone(), true).await;
+    let server = MockServer::start().await;
+    let (entry, state) = retry_download_from(format!("http://{audio}/audio.mp3"), &server).await;
+
+    assert_eq!(entry.status, Status::Done, "unexpected status: {entry:?}");
+    assert_eq!(entry.audio_size_bytes, Some(body.len() as u64));
+    let library = state.library.as_ref().unwrap();
+    let on_disk = std::fs::read(library.audio_path(&entry)).unwrap();
+    assert!(
+        on_disk == body,
+        "file differs from the source ({} bytes)",
+        on_disk.len()
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    // Each attempt asks Podimo for a newly signed URL.
+    let audio_url_queries = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| String::from_utf8_lossy(&r.body).contains("ShortLivedAudiobookMediaUrlQuery"))
+        .count();
+    assert_eq!(audio_url_queries, 2);
+}
+
+#[tokio::test]
+async fn a_server_without_range_support_restarts_the_download() {
+    let body = audio_body();
+    let (audio, connections) = flaky_audio_server(body.clone(), false).await;
+    let server = MockServer::start().await;
+    let (entry, state) = retry_download_from(format!("http://{audio}/audio.mp3"), &server).await;
+
+    assert_eq!(entry.status, Status::Done, "unexpected status: {entry:?}");
+    let library = state.library.as_ref().unwrap();
+    let on_disk = std::fs::read(library.audio_path(&entry)).unwrap();
+    assert!(
+        on_disk == body,
+        "file differs from the source ({} bytes)",
+        on_disk.len()
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_error_status_is_not_retried() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/audio.mp3"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let (entry, _state) = retry_download_from(format!("{}/audio.mp3", server.uri()), &server).await;
+
+    assert_eq!(entry.status, Status::Failed, "unexpected status: {entry:?}");
+    let error = entry.error.unwrap_or_default();
+    assert!(error.contains("403"), "{error}");
+    let audio_requests = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/audio.mp3")
+        .count();
+    assert_eq!(audio_requests, 1);
 }

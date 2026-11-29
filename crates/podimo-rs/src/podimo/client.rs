@@ -415,6 +415,17 @@ impl PodimoClient {
         audio_cache.insert(cache_key, url.clone()).await;
         Ok(url)
     }
+
+    /// Forget the cached audio URL, so the next `get_audiobook_audio_url` asks Podimo for a new one.
+    pub async fn forget_audiobook_audio_url(
+        &self,
+        audiobook_id: &str,
+        audio_cache: &TtlCache<String>,
+    ) {
+        audio_cache
+            .remove(&format!("{}__{audiobook_id}", self.key))
+            .await;
+    }
 }
 
 fn get_str<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
