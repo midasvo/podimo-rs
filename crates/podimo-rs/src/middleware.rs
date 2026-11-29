@@ -49,8 +49,8 @@ pub(crate) async fn after_request(
     };
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
 
-    // Milestone access log for content and app routes (silences /healthz polling)
-    if path != "/healthz" {
+    // Milestone access log for content and app routes.
+    if !is_monitor_path(&path) {
         let display_path = sanitize_path_for_log(&path);
         let elapsed = start.elapsed();
         let status_code = status.as_u16();
@@ -76,6 +76,13 @@ pub(crate) async fn after_request(
     response
 }
 
+/// Paths a monitor polls, which the access log leaves out. `/checks.json`
+/// answers 503 for as long as a show fails; logged per poll that would be an
+/// ERROR line a minute, and `checks` already logs each failed check once.
+fn is_monitor_path(path: &str) -> bool {
+    matches!(path, "/healthz" | "/checks.json")
+}
+
 /// Sanitize paths with large tokens (like `/stream/<base64_token>/<id>.ext`)
 /// so logs stay readable and signed URLs aren't dumped verbatim.
 fn sanitize_path_for_log(path: &str) -> String {
@@ -99,5 +106,15 @@ mod tests {
         );
         assert_eq!(sanitize_path_for_log("/stream/ep.aac"), "/stream/ep.aac");
         assert_eq!(sanitize_path_for_log("/feed/abc.xml"), "/feed/abc.xml");
+    }
+
+    #[test]
+    fn polled_paths_stay_out_of_the_access_log() {
+        assert!(is_monitor_path("/healthz"));
+        assert!(is_monitor_path("/checks.json"));
+        // The page itself and everything else is logged.
+        assert!(!is_monitor_path("/checks"));
+        assert!(!is_monitor_path("/checks/run"));
+        assert!(!is_monitor_path("/feed/abc.xml"));
     }
 }

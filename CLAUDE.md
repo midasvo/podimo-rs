@@ -229,8 +229,8 @@ Lines are `LEVEL | timestamp | message`, or JSON with `PODIMO_LOG_JSON=true`.
 DEBUG with `DEBUG=true`, and other crates at WARN (INFO with `DEBUG=true`).
 `RUST_LOG` replaces that, but hyper, reqwest, h2 and rustls stay at WARN unless
 it names one of them: at DEBUG they log every pooled connection.
-`middleware.rs` logs each request except `/healthz` (5xx at ERROR, 4xx at
-WARN), with the `/stream` token masked, and a streamed `/stream` body logs
+`middleware.rs` logs each request except `/healthz` and `/checks.json`, which
+monitors poll (5xx at ERROR, 4xx at WARN), with the `/stream` token masked, and a streamed `/stream` body logs
 whether it finished, failed upstream or lost its client.
 
 ## Gotchas
