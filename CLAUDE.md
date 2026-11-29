@@ -167,7 +167,9 @@ of ~10 s MPEG-TS segments with AAC-LC. There is no progressive file upstream.
 `tokens` (5 days), `podcasts` (6 h), `audiobook_meta` (6 h), `audiobook_audio`
 (10 min) and `head` (7 days). Entries live in moka and are mirrored to
 `<CACHE_DIR>/<name>/<key>.json`, loaded lazily on first read. Expired entries
-stay on disk: `get` skips them, `get_stale` returns them too. `url_head_info`
+stay on disk for 30 days: `get` skips them, `get_stale` returns them too. A
+background sweep at startup and then daily deletes files that expired more
+than 30 days ago, unparsable files, and `.tmp` files older than an hour. `url_head_info`
 caches only 2xx answers. It retries a 5xx like a timeout or connection error,
 but not another error status. When the probe fails it returns the expired
 `head` entry, since a stale size beats a failed probe. Without one, an error

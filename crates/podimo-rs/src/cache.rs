@@ -89,6 +89,19 @@ impl Caches {
         )
         .await;
 
+        let dirs: Vec<PathBuf> = [
+            tokens.dir(),
+            podcasts.dir(),
+            audiobook_meta.dir(),
+            audiobook_audio.dir(),
+            head.dir(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(Path::to_path_buf)
+        .collect();
+        tokio::spawn(sweep_loop(dirs));
+
         Self {
             tokens,
             podcasts,
@@ -101,8 +114,8 @@ impl Caches {
 
 /// In-memory TTL cache with optional persistence to disk. Inserts write the
 /// disk file before returning; reads check moka first and load from disk on a
-/// miss. Expired entries stay on disk, so [`Self::get_stale`] still finds one
-/// after its TTL, restarts included.
+/// miss. Expired entries stay on disk for 30 days (see `sweep_dir`), so
+/// [`Self::get_stale`] still finds one after its TTL, restarts included.
 #[derive(Clone)]
 pub struct TtlCache<V>
 where
@@ -165,6 +178,11 @@ where
 
     /// The value under `key`, unless it has expired. An expired entry is
     /// dropped from memory but not from disk.
+    /// The directory this cache mirrors its entries to, if it has one.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     pub async fn get(&self, key: &str) -> Option<V> {
         if let Some(entry) = self.inner.get(key).await {
             if entry.expiry > now_secs() {
@@ -328,9 +346,89 @@ async fn remove_legacy_dir(dir: &Path) {
     let _ = fs::remove_dir(dir).await;
 }
 
+/// How long an expired entry is kept as a fallback before its file is deleted.
+const STALE_KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How often the background sweep runs.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Deletes the files in `dir` that are no use any more: entries that
+/// expired more than `keep` before `now` (unix seconds), files that don't
+/// parse, and `.tmp` files older than an hour. Returns how many it deleted.
+async fn sweep_dir(dir: &Path, now: u64, keep: Duration) -> usize {
+    #[derive(Deserialize)]
+    struct ExpiryOnly {
+        expiry: u64,
+    }
+
+    let Ok(mut entries) = fs::read_dir(dir).await else {
+        return 0;
+    };
+    let mut removed = 0;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        // Regular files directly in `dir`: never directories, never recursion.
+        if !entry.file_type().await.is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let stale = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("json") => match fs::read(&path).await {
+                Ok(bytes) => match serde_json::from_slice::<ExpiryOnly>(&bytes) {
+                    Ok(e) => e.expiry.saturating_add(keep.as_secs()) < now,
+                    Err(_) => true,
+                },
+                Err(err) => {
+                    tracing::warn!(target: "podimo::cache", "sweep read {}: {err}", path.display());
+                    continue;
+                }
+            },
+            Some("tmp") => match entry.metadata().await.and_then(|m| m.modified()) {
+                Ok(modified) => secs_of(modified).saturating_add(3600) < now,
+                Err(err) => {
+                    tracing::warn!(target: "podimo::cache", "sweep stat {}: {err}", path.display());
+                    continue;
+                }
+            },
+            _ => false,
+        };
+        if stale {
+            match fs::remove_file(&path).await {
+                Ok(()) => removed += 1,
+                Err(err) => {
+                    tracing::warn!(target: "podimo::cache", "sweep remove {}: {err}", path.display())
+                }
+            }
+        }
+    }
+    removed
+}
+
+fn secs_of(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Runs [`sweep_dir`] over each cache directory at startup and then once a day.
+async fn sweep_loop(dirs: Vec<PathBuf>) {
+    loop {
+        let now = now_secs();
+        let mut removed = 0;
+        for dir in &dirs {
+            removed += sweep_dir(dir, now, STALE_KEEP).await;
+        }
+        if removed > 0 {
+            tracing::info!(target: "podimo::cache", "removed {removed} expired cache files");
+        }
+        tokio::time::sleep(SWEEP_INTERVAL).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY: u64 = 86_400;
 
     #[tokio::test]
     async fn insert_then_retrieve_before_expiry() {
@@ -531,6 +629,88 @@ mod tests {
 
         let c2: TtlCache<String> = TtlCache::new("test", Some(dir), Duration::from_secs(60)).await;
         assert_eq!(c2.get_stale("k").await, Some(Hit::Fresh("old".into())));
+    }
+
+    #[tokio::test]
+    async fn sweep_deletes_only_entries_expired_long_ago() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = now_secs();
+        let entry = |expiry: u64| format!(r#"{{"expiry": {expiry}, "value": "x"}}"#);
+        std::fs::write(dir.join("fresh.json"), entry(now + 60)).unwrap();
+        std::fs::write(dir.join("expired_recently.json"), entry(now - DAY)).unwrap();
+        std::fs::write(dir.join("expired_long_ago.json"), entry(now - 31 * DAY)).unwrap();
+        std::fs::write(dir.join("garbage.json"), "not json").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not ours").unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("old.json"), entry(now - 1000 * DAY)).unwrap();
+
+        let removed = sweep_dir(dir, now, STALE_KEEP).await;
+
+        assert_eq!(removed, 2);
+        assert!(dir.join("fresh.json").exists());
+        assert!(dir.join("expired_recently.json").exists());
+        assert!(!dir.join("expired_long_ago.json").exists());
+        assert!(!dir.join("garbage.json").exists());
+        assert!(dir.join("notes.txt").exists());
+        assert!(
+            dir.join("sub").join("old.json").exists(),
+            "subdirectories are not swept"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_removes_only_temp_files_older_than_an_hour() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = now_secs();
+        let old = dir.join("a.json.0123abcd.tmp");
+        let young = dir.join("b.json.4567ef01.tmp");
+        std::fs::write(&old, "partial").unwrap();
+        std::fs::write(&young, "partial").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(2 * 3600))
+            .unwrap();
+
+        let removed = sweep_dir(dir, now, STALE_KEEP).await;
+
+        assert_eq!(removed, 1);
+        assert!(!old.exists());
+        assert!(
+            young.exists(),
+            "a write in progress is younger than an hour"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_keeps_recently_expired_entries_for_get_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let now = now_secs();
+        std::fs::write(
+            dir.join("expired_recently.json"),
+            format!(r#"{{"expiry": {}, "value": "x"}}"#, now - DAY),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("expired_long_ago.json"),
+            format!(r#"{{"expiry": {}, "value": "x"}}"#, now - 31 * DAY),
+        )
+        .unwrap();
+
+        sweep_dir(&dir, now, STALE_KEEP).await;
+
+        let cache: TtlCache<String> =
+            TtlCache::new("test", Some(dir.clone()), Duration::from_secs(60)).await;
+        assert_eq!(
+            cache.get_stale("expired_recently").await,
+            Some(Hit::Expired("x".into()))
+        );
+        assert_eq!(cache.get_stale("expired_long_ago").await, None);
+        assert_eq!(cache.dir(), Some(dir.as_path()));
     }
 
     #[tokio::test]
