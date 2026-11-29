@@ -215,7 +215,7 @@ async fn handle_add(State(state): State<AppState>, Form(form): Form<AddForm>) ->
         return render_index_with_error(&state, "Invalid audiobook id format.").await;
     }
 
-    let auth = match library_client(&state).await {
+    let mut auth = match library_client(&state).await {
         Ok(a) => a,
         Err(err) => return render_index_with_error(&state, &err).await,
     };
@@ -223,7 +223,7 @@ async fn handle_add(State(state): State<AppState>, Form(form): Form<AddForm>) ->
     // Fetch metadata synchronously so we can populate the library row before
     // kicking off the (potentially long) audio download. Bail early on a bad
     // id rather than persisting an empty entry.
-    let meta = match fetch_audiobook_meta(&state, &auth, &audiobook_id).await {
+    let meta = match fetch_audiobook_meta(&state, &mut auth, &audiobook_id).await {
         Ok(v) => v,
         Err(err) => return render_index_with_error(&state, &err).await,
     };
@@ -307,25 +307,33 @@ async fn library_client(state: &AppState) -> Result<Authorized, String> {
 /// Shared by `handle_add` and `handle_retry`.
 async fn fetch_audiobook_meta(
     state: &AppState,
-    auth: &Authorized,
+    auth: &mut Authorized,
     audiobook_id: &str,
 ) -> Result<Arc<Value>, String> {
-    let result = auth
-        .client
-        .get_audiobook(
-            &state.scraper,
-            &state.config,
-            audiobook_id,
-            &state.caches.audiobook_meta,
-        )
-        .await;
+    let fetch = |client: &PodimoClient| {
+        let client = client.clone();
+        async move {
+            client
+                .get_audiobook(
+                    &state.scraper,
+                    &state.config,
+                    audiobook_id,
+                    &state.caches.audiobook_meta,
+                )
+                .await
+        }
+    };
+    let mut result = fetch(&auth.client).await;
+    if let Err(err) = &result {
+        // A cached token upstream no longer takes: log in again, retry once.
+        if auth.relogin_after(state, err).await {
+            result = fetch(&auth.client).await;
+        }
+    }
     match result {
         Ok(meta) => Ok(meta),
         Err(err) if err.is_not_found() => Err("Audiobook not found upstream.".to_string()),
-        Err(err) => {
-            auth.forget_token_after(state, &err).await;
-            Err(format!("Couldn't fetch audiobook metadata: {err}"))
-        }
+        Err(err) => Err(format!("Couldn't fetch audiobook metadata: {err}")),
     }
 }
 
@@ -357,11 +365,11 @@ async fn handle_retry(State(state): State<AppState>, Path(id): Path<String>) -> 
         return Redirect::to("/library").into_response();
     }
 
-    let auth = match library_client(&state).await {
+    let mut auth = match library_client(&state).await {
         Ok(a) => a,
         Err(err) => return render_index_with_error(&state, &err).await,
     };
-    let meta = match fetch_audiobook_meta(&state, &auth, &id).await {
+    let meta = match fetch_audiobook_meta(&state, &mut auth, &id).await {
         Ok(v) => v,
         Err(err) => return render_index_with_error(&state, &err).await,
     };

@@ -25,11 +25,26 @@ pub enum ClientError {
     /// GraphQL returned errors. Inspect the message for "not found" routing.
     #[error("graphql error: {0}")]
     GraphQl(String),
+
+    /// Podimo answered HTTP 401: the token is not accepted.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
 }
 
 impl ClientError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, ClientError::GraphQl(msg) if msg.to_lowercase().contains("not found"))
+    }
+
+    /// True when the error can mean "this login token is no longer valid":
+    /// HTTP 401, or a GraphQL error other than not-found. Network errors,
+    /// timeouts and 5xx say nothing about the token.
+    pub fn is_token_rejection(&self) -> bool {
+        match self {
+            ClientError::Unauthorized(_) => true,
+            ClientError::GraphQl(_) => !self.is_not_found(),
+            _ => false,
+        }
     }
 }
 
@@ -117,7 +132,9 @@ impl PodimoClient {
             .await
             .map_err(|err| match err {
                 // Podimo answers a wrong email or password with a GraphQL error here.
-                ClientError::GraphQl(msg) => ClientError::InvalidCredentials(msg),
+                ClientError::GraphQl(msg) | ClientError::Unauthorized(msg) => {
+                    ClientError::InvalidCredentials(msg)
+                }
                 other => other,
             })?;
         let token = get_str(&result, &["tokenWithCredentials", "token"])
@@ -456,6 +473,12 @@ async fn post_graphql(
     let url = graphql_request_url(config);
     let response = build_request(scraper, &url, headers, &body).await?;
 
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(ClientError::Unauthorized(format!(
+            "Podimo returned status 401 (target host: {})",
+            host_only(&url),
+        )));
+    }
     if !response.status().is_success() {
         // Don't leak proxy API keys in the URL — log the configured destination
         // host, never the formatted SCRAPER_API/ZENROWS_API URL that includes the key.

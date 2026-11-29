@@ -126,20 +126,32 @@ async fn perform(
         return Err("entry vanished mid-download".into());
     }
 
-    let mut audio_url = match podimo
+    // Our own copy of the client: a new login below replaces its token, and
+    // the fetches for a resumed download further down must use that one too.
+    let mut podimo = podimo.clone();
+    let mut result = podimo
         .get_audiobook_audio_url(scraper, config, audiobook_id, &caches.audiobook_audio)
-        .await
-    {
-        Ok(url) => url,
-        Err(err) => {
-            // The token may be a cached one upstream has revoked since: drop
-            // it so the next attempt logs in again.
-            if !err.is_not_found() {
-                caches.tokens.remove(&podimo.key).await;
+        .await;
+    if result.as_ref().is_err_and(|err| err.is_token_rejection()) {
+        // The token may be a cached one upstream has revoked since: log in
+        // again and retry once. An outage keeps the token.
+        caches.tokens.remove(&podimo.key).await;
+        match podimo.login(scraper, config).await {
+            Ok(token) => {
+                caches.tokens.insert(podimo.key.clone(), token).await;
+                result = podimo
+                    .get_audiobook_audio_url(scraper, config, audiobook_id, &caches.audiobook_audio)
+                    .await;
             }
-            return Err(format!("fetch audio url: {err}"));
+            Err(err) => {
+                tracing::warn!(
+                    target: "podimo::library",
+                    "logging in again after a rejected token failed: {err}"
+                );
+            }
         }
-    };
+    }
+    let mut audio_url = result.map_err(|err| format!("fetch audio url: {err}"))?;
 
     // Cover is best-effort — a failed cover should not kill the audio download.
     if let Some(url) = cover_url {

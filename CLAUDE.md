@@ -85,9 +85,11 @@ crates/podimo-rs/tests/       integration tests; Podimo is mocked with wiremock
    against the episode id and playlist URL.
 2. `PodimoClient::login` does three GraphQL calls; the token is cached under
    `sha256(user~pass)`. A GraphQL error on the login query itself is a wrong
-   email or password: 401. When a query with a cached token fails with
-   anything but not-found, the token is dropped so the next request logs in
-   again. `get_podcasts` pages episodes 100 at a time and `?limit` stops after
+   email or password: 401. When a query with a cached token fails with HTTP
+   401 or a GraphQL error other than not-found, the token is dropped and the
+   request logs in again and retries once (`Authorized::relogin_after`; library
+   downloads do the same). A timeout, connection error or 5xx keeps the token.
+   `get_podcasts` pages episodes 100 at a time and `?limit` stops after
    the pages it needs. The listing is cached per account (that hash) and
    show: `p<n>` for the first `n` pages, shared by every limit in that
    hundred, or `all` once the show ran out, which serves any limit. The

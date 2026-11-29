@@ -23,17 +23,45 @@ pub(crate) struct Authorized {
     pub client: PodimoClient,
     pub locale: String,
     /// The token came from the cache rather than a login just now, so
-    /// upstream may have revoked it since. See [`Self::forget_token_after`].
+    /// upstream may have revoked it since. See [`Self::relogin_after`].
     pub token_from_cache: bool,
 }
 
 impl Authorized {
-    /// Called when a query with this login failed. Unless the content just
-    /// doesn't exist, a cached token may be what upstream rejected: drop it,
-    /// so the next request logs in again instead of failing until it expires.
-    pub(crate) async fn forget_token_after(&self, state: &AppState, err: &ClientError) {
-        if self.token_from_cache && !err.is_not_found() {
-            state.caches.tokens.remove(&self.client.key).await;
+    /// After a query failed with `err`: when the token came from the cache and
+    /// `err` may be a rejected token, drop it, log in again and store the new
+    /// token. Returns true when the caller should run its query once more.
+    ///
+    /// An outage (timeout, 5xx) says nothing about the token, so it stays.
+    /// Clears `token_from_cache` on success, so a second call returns false:
+    /// at most one retry per request.
+    pub(crate) async fn relogin_after(&mut self, state: &AppState, err: &ClientError) -> bool {
+        if !(self.token_from_cache && err.is_token_rejection()) {
+            return false;
+        }
+        state.caches.tokens.remove(&self.client.key).await;
+        // No email in these: on a shared instance, they're other people's.
+        tracing::info!(
+            target: "podimo::auth",
+            "cached token rejected ({err}), logging in again"
+        );
+        match self.client.login(&state.scraper, &state.config).await {
+            Ok(token) => {
+                state
+                    .caches
+                    .tokens
+                    .insert(self.client.key.clone(), token)
+                    .await;
+                self.token_from_cache = false;
+                true
+            }
+            Err(login_err) => {
+                tracing::warn!(
+                    target: "podimo::auth",
+                    "logging in again after a rejected token failed: {login_err}"
+                );
+                false
+            }
         }
     }
 }

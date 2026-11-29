@@ -672,11 +672,13 @@ async fn wrong_password_returns_401() {
     handle.abort();
 }
 
-#[tokio::test]
-async fn a_cached_token_upstream_rejects_is_dropped() {
-    // Only `fresh-token` works upstream; the cache starts out holding one
-    // Podimo no longer accepts.
-    let server = MockServer::start().await;
+/// A mock where the login hands out `fresh-token` and the episodes query
+/// only works with that token; for any other token it answers `rejection()`.
+/// Returns the number of `AuthorizationAuthorize` calls so far.
+async fn install_token_checking_mock(
+    server: &MockServer,
+    rejection: fn() -> ResponseTemplate,
+) -> Arc<AtomicUsize> {
     let logins = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&logins);
     Mock::given(method("POST"))
@@ -700,23 +702,26 @@ async fn a_cached_token_upstream_rejects_is_dropped() {
             if token == Some("fresh-token") {
                 ResponseTemplate::new(200).set_body_json(fake_episodes_payload())
             } else {
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "errors": [{ "message": "Unauthorized" }]
-                }))
+                rejection()
             }
         })
-        .mount(&server)
+        .mount(server)
         .await;
+    logins
+}
 
-    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
-        .await
-        .unwrap();
-    // What `util::token_key` computes for a@b.com / pw.
-    let key = hex::encode(Sha256::digest(b"a@b.com~pw"));
+/// What `util::token_key` computes for a@b.com / pw.
+fn test_token_key() -> String {
+    hex::encode(Sha256::digest(b"a@b.com~pw"))
+}
+
+/// Puts `token` in the token cache for a@b.com / pw, and a size for `ep1`
+/// in the head cache so the feed renders without probing example.com.
+async fn seed_token_and_head(state: &AppState, token: &str) {
     state
         .caches
         .tokens
-        .insert(key.clone(), "stale-token".into())
+        .insert(test_token_key(), token.into())
         .await;
     state
         .caches
@@ -729,22 +734,76 @@ async fn a_cached_token_upstream_rejects_is_dropped() {
             },
         )
         .await;
-    let (addr, handle) = boot_with_state(state.clone()).await;
-    let feed = || {
-        http_client()
-            .get(format!("http://{addr}/feed/{PODCAST_ID}.xml"))
-            .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "pw"))
-            .send()
-    };
+}
 
-    assert_eq!(feed().await.unwrap().status(), 500, "the stale token fails");
-    assert_eq!(state.caches.tokens.get(&key).await, None, "and is dropped");
-    assert_eq!(
-        feed().await.unwrap().status(),
-        200,
-        "so the next one logs in"
-    );
+async fn get_feed(addr: SocketAddr) -> reqwest::Response {
+    http_client()
+        .get(format!("http://{addr}/feed/{PODCAST_ID}.xml"))
+        .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "pw"))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_cached_token_upstream_rejects_is_replaced_in_the_same_request() {
+    // Only `fresh-token` works upstream; the cache starts out holding one
+    // Podimo no longer accepts.
+    let server = MockServer::start().await;
+    let logins = install_token_checking_mock(&server, || {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "errors": [{ "message": "Unauthorized" }]
+        }))
+    })
+    .await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    seed_token_and_head(&state, "stale-token").await;
+    let (addr, handle) = boot_with_state(state.clone()).await;
+
+    assert_eq!(get_feed(addr).await.status(), 200, "logs in again at once");
     assert_eq!(logins.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        state.caches.tokens.get(&test_token_key()).await.as_deref(),
+        Some("fresh-token")
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn http_401_counts_as_a_rejected_token() {
+    let server = MockServer::start().await;
+    let logins = install_token_checking_mock(&server, || ResponseTemplate::new(401)).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    seed_token_and_head(&state, "stale-token").await;
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 200);
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn an_upstream_outage_keeps_the_cached_token() {
+    let server = MockServer::start().await;
+    let logins = install_token_checking_mock(&server, || ResponseTemplate::new(503)).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    // The mock rejects every token but `fresh-token`, so a 503 is all this
+    // cached one gets: an outage, which says nothing about the token.
+    seed_token_and_head(&state, "good-token").await;
+    let (addr, handle) = boot_with_state(state.clone()).await;
+
+    assert!(get_feed(addr).await.status().is_server_error());
+    assert_eq!(
+        state.caches.tokens.get(&test_token_key()).await.as_deref(),
+        Some("good-token")
+    );
+    assert_eq!(logins.load(Ordering::SeqCst), 0);
     handle.abort();
 }
 

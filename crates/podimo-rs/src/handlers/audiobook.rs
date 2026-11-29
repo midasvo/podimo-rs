@@ -13,7 +13,7 @@ use axum::Router;
 use std::collections::HashMap;
 
 use crate::error::AppError;
-use crate::handlers::auth::authorize_request;
+use crate::handlers::auth::{authorize_request, Authorized};
 use crate::state::AppState;
 
 pub(crate) fn router() -> Router<AppState> {
@@ -31,7 +31,7 @@ async fn serve(
         return (StatusCode::NOT_FOUND, "404 Not found.").into_response();
     };
 
-    let auth = match authorize_request(
+    let mut auth = match authorize_request(
         &state,
         &params,
         &req_headers,
@@ -49,26 +49,44 @@ async fn serve(
     // and both go through the same Cloudflare-bypass path, so the cold-cache
     // wall-time is dominated by the slower of the two — `tokio::join!` halves
     // it. On warm cache each branch short-circuits before any network call.
-    let (meta_result, audio_result) = tokio::join!(
-        auth.client.get_audiobook(
-            &state.scraper,
-            &state.config,
-            audiobook_id,
-            &state.caches.audiobook_meta,
-        ),
-        auth.client.get_audiobook_audio_url(
-            &state.scraper,
-            &state.config,
-            audiobook_id,
-            &state.caches.audiobook_audio,
-        ),
-    );
+    let fetch = |auth: &Authorized| {
+        let client = auth.client.clone();
+        let state = state.clone();
+        let audiobook_id = audiobook_id.to_string();
+        async move {
+            tokio::join!(
+                client.get_audiobook(
+                    &state.scraper,
+                    &state.config,
+                    &audiobook_id,
+                    &state.caches.audiobook_meta,
+                ),
+                client.get_audiobook_audio_url(
+                    &state.scraper,
+                    &state.config,
+                    &audiobook_id,
+                    &state.caches.audiobook_audio,
+                ),
+            )
+        }
+    };
+    let (mut meta_result, mut audio_result) = fetch(&auth).await;
+    // A cached token upstream no longer takes: log in again and run both
+    // queries once more, rather than fail this request and fix only the next.
+    let rejection = [meta_result.as_ref().err(), audio_result.as_ref().err()]
+        .into_iter()
+        .flatten()
+        .find(|err| err.is_token_rejection());
+    if let Some(err) = rejection {
+        if auth.relogin_after(&state, err).await {
+            (meta_result, audio_result) = fetch(&auth).await;
+        }
+    }
 
     let meta = match meta_result {
         Ok(v) => v,
         Err(err) if err.is_not_found() => return AppError::NotFound.into_response(),
         Err(err) => {
-            auth.forget_token_after(&state, &err).await;
             return AppError::Internal(format!("fetch audiobook: {err}")).into_response();
         }
     };
@@ -77,7 +95,6 @@ async fn serve(
         Ok(v) => v,
         Err(err) if err.is_not_found() => return AppError::NotFound.into_response(),
         Err(err) => {
-            auth.forget_token_after(&state, &err).await;
             return AppError::Internal(format!("fetch audiobook audio: {err}")).into_response();
         }
     };

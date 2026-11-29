@@ -8,7 +8,7 @@ use axum::Router;
 use std::collections::HashMap;
 
 use crate::error::AppError;
-use crate::handlers::auth::authorize_request;
+use crate::handlers::auth::{authorize_request, Authorized};
 use crate::podimo::rss::StreamLinks;
 use crate::state::AppState;
 use crate::util::{amp_arg, request_base_url};
@@ -44,27 +44,41 @@ async fn serve(
         None => None,
     };
 
-    let auth =
+    let mut auth =
         match authorize_request(&state, &params, &req_headers, &uri, podcast_id, "podcast").await {
             Ok(a) => a,
             Err(resp) => return resp,
         };
 
-    let payload = match auth
-        .client
-        .get_podcasts(
-            &state.scraper,
-            &state.config,
-            podcast_id,
-            limit,
-            &state.caches.podcasts,
-        )
-        .await
-    {
+    let fetch = |auth: &Authorized| {
+        let client = auth.client.clone();
+        let state = state.clone();
+        let podcast_id = podcast_id.to_string();
+        async move {
+            client
+                .get_podcasts(
+                    &state.scraper,
+                    &state.config,
+                    &podcast_id,
+                    limit,
+                    &state.caches.podcasts,
+                )
+                .await
+        }
+    };
+    let mut result = fetch(&auth).await;
+    if let Err(err) = &result {
+        // A cached token upstream no longer takes: log in again and retry
+        // once, rather than fail this request and fix only the next one.
+        if !err.is_not_found() && auth.relogin_after(&state, err).await {
+            result = fetch(&auth).await;
+        }
+    }
+
+    let payload = match result {
         Ok(v) => v,
         Err(err) if err.is_not_found() => return AppError::NotFound.into_response(),
         Err(err) => {
-            auth.forget_token_after(&state, &err).await;
             return AppError::Internal(format!("fetch podcasts: {err}")).into_response();
         }
     };
