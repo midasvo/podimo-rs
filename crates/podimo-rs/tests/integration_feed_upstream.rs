@@ -4,7 +4,7 @@
 //! pre-populated so no episode-media HEAD probe goes out.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -804,6 +804,69 @@ async fn an_upstream_outage_keeps_the_cached_token() {
         Some("good-token")
     );
     assert_eq!(logins.load(Ordering::SeqCst), 0);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn an_expired_listing_is_served_when_podimo_is_down() {
+    let server = MockServer::start().await;
+    let down = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&down);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            if let Some(resp) = login_response(&body) {
+                return resp;
+            }
+            if flag.load(Ordering::SeqCst) {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_json(fake_episodes_payload())
+            }
+        })
+        .mount(&server)
+        .await;
+    let mut config = make_config(format!("{}/graphql", server.uri()));
+    config.podcast_cache_time = 1;
+    let state = AppState::new(config).await.unwrap();
+    seed_token_and_head(&state, "token-a@b.com").await;
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 200);
+    down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let resp = get_feed(addr).await;
+    assert_eq!(resp.status(), 200);
+    assert!(resp.text().await.unwrap().contains("Episode 1"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn an_outage_without_a_cached_listing_returns_503() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            login_response(&body).unwrap_or_else(|| ResponseTemplate::new(503))
+        })
+        .mount(&server)
+        .await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 503);
+    // `/audiobook` has no stale fallback, but maps an outage the same way.
+    let resp = http_client()
+        .get(format!("http://{addr}/audiobook/{PODCAST_ID}.xml"))
+        .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "pw"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
     handle.abort();
 }
 

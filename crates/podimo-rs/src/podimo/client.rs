@@ -8,9 +8,12 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::cache::TtlCache;
+use crate::cache::{Hit, TtlCache};
 use crate::config::Config;
 use crate::util::{generate_headers, is_correct_email, random_flyer_id, token_key};
+
+/// Episodes per `podcastEpisodes` page.
+const PAGE_MAX: usize = 100;
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -221,13 +224,12 @@ impl PodimoClient {
         limit: Option<usize>,
         podcast_cache: &TtlCache<Arc<Value>>,
     ) -> Result<Arc<Value>, ClientError> {
-        const PAGE_MAX: usize = 100;
-        let all_key = format!("{}__{podcast_id}__all", self.key);
+        let all_key = self.all_key(podcast_id);
         if let Some(cached) = podcast_cache.get(&all_key).await {
             return Ok(cached);
         }
         let pages_wanted = limit.map(|n| n.div_ceil(PAGE_MAX));
-        let pages_key = pages_wanted.map(|p| format!("{}__{podcast_id}__p{p}", self.key));
+        let pages_key = pages_wanted.map(|p| self.pages_key(podcast_id, p));
         if let Some(key) = &pages_key {
             if let Some(cached) = podcast_cache.get(key).await {
                 return Ok(cached);
@@ -334,6 +336,34 @@ impl PodimoClient {
         };
         podcast_cache.insert(cache_key, Arc::clone(&arc)).await;
         Ok(arc)
+    }
+
+    /// The cached listing for `podcast_id`, even when it has expired. For when
+    /// fetching a new one failed.
+    pub async fn get_podcasts_stale(
+        &self,
+        podcast_id: &str,
+        limit: Option<usize>,
+        podcast_cache: &TtlCache<Arc<Value>>,
+    ) -> Option<Arc<Value>> {
+        let mut hit = podcast_cache.get_stale(&self.all_key(podcast_id)).await;
+        if let (None, Some(n)) = (&hit, limit) {
+            let key = self.pages_key(podcast_id, n.div_ceil(PAGE_MAX));
+            hit = podcast_cache.get_stale(&key).await;
+        }
+        hit.map(|hit| match hit {
+            Hit::Fresh(v) | Hit::Expired(v) => v,
+        })
+    }
+
+    /// Cache key of a listing that reached the end of the show.
+    fn all_key(&self, podcast_id: &str) -> String {
+        format!("{}__{podcast_id}__all", self.key)
+    }
+
+    /// Cache key of a listing of the first `pages` pages.
+    fn pages_key(&self, podcast_id: &str, pages: usize) -> String {
+        format!("{}__{podcast_id}__p{pages}", self.key)
     }
 
     /// Fetch the metadata for a single audiobook via `audiobookById`. Cached as

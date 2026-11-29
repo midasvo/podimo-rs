@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use crate::error::AppError;
 use crate::handlers::auth::{authorize_request, Authorized};
+use crate::podimo::ClientError;
 use crate::state::AppState;
 
 pub(crate) fn router() -> Router<AppState> {
@@ -86,6 +87,9 @@ async fn serve(
     let meta = match meta_result {
         Ok(v) => v,
         Err(err) if err.is_not_found() => return AppError::NotFound.into_response(),
+        Err(err @ ClientError::Upstream(_)) => {
+            return AppError::UpstreamUnavailable(err.to_string()).into_response();
+        }
         Err(err) => {
             return AppError::Internal(format!("fetch audiobook: {err}")).into_response();
         }
@@ -94,6 +98,9 @@ async fn serve(
     let audio_url = match audio_result {
         Ok(v) => v,
         Err(err) if err.is_not_found() => return AppError::NotFound.into_response(),
+        Err(err @ ClientError::Upstream(_)) => {
+            return AppError::UpstreamUnavailable(err.to_string()).into_response();
+        }
         Err(err) => {
             return AppError::Internal(format!("fetch audiobook audio: {err}")).into_response();
         }

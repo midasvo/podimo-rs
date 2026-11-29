@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use crate::error::AppError;
 use crate::handlers::auth::{authorize_request, Authorized};
 use crate::podimo::rss::StreamLinks;
+use crate::podimo::ClientError;
 use crate::state::AppState;
 use crate::util::{amp_arg, request_base_url};
 
@@ -79,7 +80,29 @@ async fn serve(
         Ok(v) => v,
         Err(err) if err.is_not_found() => return AppError::NotFound.into_response(),
         Err(err) => {
-            return AppError::Internal(format!("fetch podcasts: {err}")).into_response();
+            // The signed stream URLs in an expired listing may no longer
+            // work, but a feed that still parses keeps the subscription and
+            // the episodes already downloaded intact, and the next refresh
+            // that gets through replaces it.
+            match auth
+                .client
+                .get_podcasts_stale(podcast_id, limit, &state.caches.podcasts)
+                .await
+            {
+                Some(stale) => {
+                    tracing::warn!(
+                        target: "podimo::feed",
+                        "serving the expired listing for {podcast_id}: {err}"
+                    );
+                    stale
+                }
+                None if matches!(err, ClientError::Upstream(_)) => {
+                    return AppError::UpstreamUnavailable(err.to_string()).into_response();
+                }
+                None => {
+                    return AppError::Internal(format!("fetch podcasts: {err}")).into_response();
+                }
+            }
         }
     };
 

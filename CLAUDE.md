@@ -179,8 +179,10 @@ of ~10 s MPEG-TS segments with AAC-LC. There is no progressive file upstream.
 `<CACHE_DIR>/<name>/<key>.json`, loaded lazily on first read. Expired entries
 stay on disk for 30 days: `get` skips them, `get_stale` returns them too. A
 background sweep at startup and then daily deletes files that expired more
-than 30 days ago, unparsable files, and `.tmp` files older than an hour. `url_head_info`
-caches only 2xx answers. It retries a 5xx like a timeout or connection error,
+than 30 days ago, unparsable files, and `.tmp` files older than an hour. When
+a refresh fails, `/feed` serves the expired listing (`get_podcasts_stale`)
+with a warning; without one, an outage gives 503. `url_head_info` caches
+only 2xx answers. It retries a 5xx like a timeout or connection error,
 but not another error status. When the probe fails it returns the expired
 `head` entry, since a stale size beats a failed probe. Without one, an error
 status gives length `0` (not cached) and no answer at all an error.
