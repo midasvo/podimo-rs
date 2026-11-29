@@ -26,7 +26,7 @@ use serde_json::Value;
 use tokio_util::io::ReaderStream;
 
 use crate::error::AppError;
-use crate::handlers::auth::Authorized;
+use crate::handlers::auth::{ensure_token, Authorized};
 use crate::library::{download, Library, LibraryEntry, Status};
 use crate::podimo::PodimoClient;
 use crate::state::AppState;
@@ -285,16 +285,9 @@ async fn library_client(state: &AppState) -> Result<Authorized, String> {
     let mut client = PodimoClient::new(email, password, &state.config.podimo_region, locale)
         .map_err(|err| format!("Credentials invalid: {err}"))?;
 
-    let cached_token = state.caches.tokens.get(&client.key).await;
-    let token_from_cache = cached_token.is_some();
-    if let Some(token) = cached_token {
-        client.token = Some(token);
-    } else {
-        match client.login(&state.scraper, &state.config).await {
-            Ok(token) => state.caches.tokens.insert(client.key.clone(), token).await,
-            Err(err) => return Err(format!("Login failed: {err}")),
-        }
-    }
+    let token_from_cache = ensure_token(state, &mut client)
+        .await
+        .map_err(|err| format!("Login failed: {err}"))?;
     Ok(Authorized {
         client,
         locale: locale.to_string(),

@@ -870,6 +870,103 @@ async fn an_outage_without_a_cached_listing_returns_503() {
     handle.abort();
 }
 
+/// A show of 30 HLS episodes, like `install_show_mock`, that counts logins
+/// and episode queries separately. The login calls are answered after
+/// `login_delay`, the episode queries after `episodes_delay`.
+async fn install_slow_show_mock(
+    server: &MockServer,
+    login_delay: Duration,
+    episodes_delay: Duration,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let logins = Arc::new(AtomicUsize::new(0));
+    let episodes = Arc::new(AtomicUsize::new(0));
+    let (login_counter, episode_counter) = (Arc::clone(&logins), Arc::clone(&episodes));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            if let Some(resp) = login_response(&body) {
+                if body["query"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("AuthorizationAuthorize")
+                {
+                    login_counter.fetch_add(1, Ordering::SeqCst);
+                }
+                return resp.set_delay(login_delay);
+            }
+            episode_counter.fetch_add(1, Ordering::SeqCst);
+            let episodes: Vec<Value> = (0..30)
+                .map(|i| {
+                    json!({
+                        "id": format!("ep{i}"),
+                        "title": format!("Episode {i}"),
+                        "publishDatetime": "2024-01-01T12:00:00Z",
+                        "audio": null,
+                        "streamMedia": {
+                            "url": format!("https://media-cdn-episodes.podimo.com/ep{i}/ep{i}.m3u8"),
+                            "duration": 1
+                        }
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({
+                    "data": { "podcast": { "title": "Test Show" }, "episodes": episodes }
+                }))
+                .set_delay(episodes_delay)
+        })
+        .mount(server)
+        .await;
+    (logins, episodes)
+}
+
+#[tokio::test]
+async fn concurrent_feed_requests_log_in_and_fetch_once() {
+    let server = MockServer::start().await;
+    let delay = Duration::from_millis(200);
+    let (logins, episodes) = install_slow_show_mock(&server, delay, delay).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    let responses = futures::future::join_all((0..5).map(|_| get_feed(addr))).await;
+    for resp in responses {
+        assert_eq!(resp.status(), 200);
+    }
+    assert_eq!(logins.load(Ordering::SeqCst), 1, "logins");
+    assert_eq!(episodes.load(Ordering::SeqCst), 1, "episode queries");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_listing_fetch_survives_the_client_leaving() {
+    let server = MockServer::start().await;
+    let (_, episodes) =
+        install_slow_show_mock(&server, Duration::ZERO, Duration::from_secs(1)).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    let impatient = reqwest::Client::builder()
+        .timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let gave_up = impatient
+        .get(format!("http://{addr}/feed/{PODCAST_ID}.xml"))
+        .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "pw"))
+        .send()
+        .await;
+    assert!(gave_up.is_err(), "the first client times out");
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(get_feed(addr).await.status(), 200);
+    assert_eq!(episodes.load(Ordering::SeqCst), 1, "episode queries");
+    handle.abort();
+}
+
 #[tokio::test]
 async fn local_credentials_log_in_with_the_configured_region_and_locale() {
     let server = MockServer::start().await;

@@ -51,11 +51,20 @@ async fn serve(
             Err(resp) => return resp,
         };
 
+    // The listing is fetched in its own task, so it is finished and cached
+    // even when the client gives up first: a large show can take longer than
+    // a podcatcher waits, and its retry then finds the listing ready. One
+    // fetch per account and show at a time; `get_podcasts` checks the cache
+    // first, so a request that waited gets the listing the other one cached.
     let fetch = |auth: &Authorized| {
         let client = auth.client.clone();
         let state = state.clone();
         let podcast_id = podcast_id.to_string();
-        async move {
+        tokio::spawn(async move {
+            let _guard = state
+                .locks
+                .lock(&format!("podcasts:{}:{podcast_id}", client.key))
+                .await;
             client
                 .get_podcasts(
                     &state.scraper,
@@ -65,14 +74,25 @@ async fn serve(
                     &state.caches.podcasts,
                 )
                 .await
+        })
+    };
+    let mut result = match fetch(&auth).await {
+        Ok(result) => result,
+        Err(err) => {
+            return AppError::Internal(format!("fetch podcasts task: {err}")).into_response()
         }
     };
-    let mut result = fetch(&auth).await;
     if let Err(err) = &result {
         // A cached token upstream no longer takes: log in again and retry
         // once, rather than fail this request and fix only the next one.
         if !err.is_not_found() && auth.relogin_after(&state, err).await {
-            result = fetch(&auth).await;
+            result = match fetch(&auth).await {
+                Ok(result) => result,
+                Err(err) => {
+                    return AppError::Internal(format!("fetch podcasts task: {err}"))
+                        .into_response()
+                }
+            };
         }
     }
 

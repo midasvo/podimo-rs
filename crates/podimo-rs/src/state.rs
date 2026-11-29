@@ -9,6 +9,7 @@ use crate::blocklist::BlockList;
 use crate::cache::Caches;
 use crate::config::Config;
 use crate::episode_files::EpisodeFiles;
+use crate::keyed_locks::KeyedLocks;
 use crate::library::Library;
 use crate::podimo::hls::SourceIndex;
 use crate::templates::Templates;
@@ -30,6 +31,9 @@ pub struct AppState {
     pub library: Option<Library>,
     /// Newest signed playlist URL per episode source (see `hls::SourceIndex`).
     pub(crate) sources: SourceIndex,
+    /// Lets one request at a time log in to an account or fetch a listing,
+    /// while the others wait for its cached result.
+    pub(crate) locks: KeyedLocks,
 }
 
 impl AppState {
@@ -93,6 +97,7 @@ impl AppState {
             episode_files,
             library,
             sources: SourceIndex::new(),
+            locks: KeyedLocks::default(),
         })
     }
 }

@@ -8,6 +8,7 @@ pub mod config;
 pub(crate) mod episode_files;
 pub(crate) mod error;
 pub(crate) mod handlers;
+pub(crate) mod keyed_locks;
 pub mod library;
 pub(crate) mod middleware;
 pub mod podimo;

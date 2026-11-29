@@ -66,6 +66,38 @@ impl Authorized {
     }
 }
 
+/// Sets `client.token` from the cache, or logs in and caches the token.
+/// Returns whether the token came from the cache.
+///
+/// One login per account at a time: a request that finds no token waits for
+/// any login already running for that account, then checks the cache again.
+/// A token another request stored meanwhile counts as from the cache.
+pub(crate) async fn ensure_token(
+    state: &AppState,
+    client: &mut PodimoClient,
+) -> Result<bool, ClientError> {
+    // No email in these: on a shared instance, they're other people's.
+    if let Some(token) = state.caches.tokens.get(&client.key).await {
+        tracing::debug!(target: "podimo::auth", "reusing cached token");
+        client.token = Some(token);
+        return Ok(true);
+    }
+    let _guard = state.locks.lock(&format!("login:{}", client.key)).await;
+    if let Some(token) = state.caches.tokens.get(&client.key).await {
+        tracing::debug!(target: "podimo::auth", "reusing the token a parallel login cached");
+        client.token = Some(token);
+        return Ok(true);
+    }
+    tracing::info!(
+        target: "podimo::auth",
+        "logging in to Podimo (region: {})",
+        client.region
+    );
+    let token = client.login(&state.scraper, &state.config).await?;
+    state.caches.tokens.insert(client.key.clone(), token).await;
+    Ok(false)
+}
+
 /// 401 with a body that helps the user re-craft a correct Basic-auth URL.
 /// Lives here (rather than in `error.rs`) because the body depends on
 /// `AppState`'s hostname, which `IntoResponse` doesn't see.
@@ -156,25 +188,16 @@ pub(crate) async fn authorize_request(
         Ok(c) => c,
         Err(_) => return Err(unauthorized_response(&state.config.hostname)),
     };
-    let cached_token = state.caches.tokens.get(&client.key).await;
-    let token_from_cache = cached_token.is_some();
-    // No email in these: on a shared instance, they're other people's.
-    if let Some(token) = cached_token {
-        tracing::debug!(target: "podimo::auth", "reusing cached token");
-        client.token = Some(token);
-    } else {
-        tracing::info!(target: "podimo::auth", "logging in to Podimo (region: {region})");
-        match client.login(&state.scraper, &state.config).await {
-            Ok(token) => state.caches.tokens.insert(client.key.clone(), token).await,
-            Err(ClientError::InvalidCredentials(_)) => {
-                return Err(unauthorized_response(&state.config.hostname));
-            }
-            Err(err) => {
-                tracing::error!(target: "podimo", "upstream auth failure: {err}");
-                return Err(AppError::UpstreamUnavailable(err.to_string()).into_response());
-            }
+    let token_from_cache = match ensure_token(state, &mut client).await {
+        Ok(from_cache) => from_cache,
+        Err(ClientError::InvalidCredentials(_)) => {
+            return Err(unauthorized_response(&state.config.hostname));
         }
-    }
+        Err(err) => {
+            tracing::error!(target: "podimo", "upstream auth failure: {err}");
+            return Err(AppError::UpstreamUnavailable(err.to_string()).into_response());
+        }
+    };
 
     Ok(Authorized {
         client,
