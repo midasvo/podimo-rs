@@ -609,6 +609,80 @@ async fn a_listing_that_reached_the_end_serves_any_limit() {
 }
 
 #[tokio::test]
+async fn a_repeating_page_stops_the_paging() {
+    // An upstream that ignores `offset`: every page is the same full one.
+    let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            if let Some(resp) = login_response(&body) {
+                return resp;
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            let episodes: Vec<Value> = (0..100)
+                .map(|i| {
+                    json!({
+                        "id": format!("ep{i}"),
+                        "title": format!("Episode {i}"),
+                        "publishDatetime": "2024-01-01T12:00:00Z",
+                        "audio": null,
+                        "streamMedia": {
+                            "url": format!("https://media-cdn-episodes.podimo.com/ep{i}/ep{i}.m3u8"),
+                            "duration": 1
+                        }
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "podcast": { "title": "Test Show" }, "episodes": episodes }
+            }))
+        })
+        .mount(&server)
+        .await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(feed_items(addr, "").await, 100);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Cached as a complete listing: the next request doesn't page again.
+    assert_eq!(feed_items(addr, "").await, 100);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn paging_stops_at_the_page_cap() {
+    // Every page is full and different: the show never runs out.
+    let server = MockServer::start().await;
+    let calls = install_show_mock(&server, usize::MAX).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    let resp = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}/feed/{PODCAST_ID}.xml"))
+        .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "pw"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        podimo_rs::podimo::client::MAX_EPISODE_PAGES
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn upstream_5xx_during_auth_returns_503() {
     // When the upstream returns 5xx (e.g. Cloudflare block), the handler must
     // map that to 503 so clients distinguish it from a bad-credentials 401.

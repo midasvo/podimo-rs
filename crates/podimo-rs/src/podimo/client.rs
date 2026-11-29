@@ -15,6 +15,10 @@ use crate::util::{generate_headers, is_correct_email, random_flyer_id, token_key
 /// Episodes per `podcastEpisodes` page.
 const PAGE_MAX: usize = 100;
 
+/// Pages fetched for one listing at most: 20,000 episodes. Far more than
+/// any real show; a guard against an upstream that never returns a short page.
+pub const MAX_EPISODE_PAGES: usize = 200;
+
 /// Attempts per GraphQL call, the first one included.
 const GRAPHQL_ATTEMPTS: u32 = 3;
 /// Wait before the second attempt; doubled before the third.
@@ -294,6 +298,9 @@ impl PodimoClient {
         let mut offset = 0;
         let mut pages = 0;
         let mut full: Option<Value> = None;
+        // `id` of the previous page's first episode, to notice an upstream
+        // that ignores `offset` and serves the same page again.
+        let mut previous_first_id: Option<String> = None;
 
         // True when the show ran out, false when `pages_wanted` stopped it.
         let exhausted = loop {
@@ -308,6 +315,20 @@ impl PodimoClient {
                 .get("episodes")
                 .and_then(|e| e.as_array())
                 .map_or(0, Vec::len);
+            let first_id = result
+                .pointer("/episodes/0/id")
+                .and_then(|id| id.as_str())
+                .map(str::to_owned);
+            if first_id.is_some() && first_id == previous_first_id {
+                // Treated as complete, so it's cached under `all` and the
+                // next request doesn't repeat this.
+                tracing::warn!(
+                    target: "podimo",
+                    "podcast {podcast_id}: page at offset {offset} repeats the previous one; stopping"
+                );
+                break true;
+            }
+            previous_first_id = first_id;
 
             match full.as_mut() {
                 None => {
@@ -329,6 +350,14 @@ impl PodimoClient {
             }
             if pages_wanted.is_some_and(|wanted| pages >= wanted) {
                 break false;
+            }
+            if pages == MAX_EPISODE_PAGES {
+                // Treated as complete too, for the same reason.
+                tracing::warn!(
+                    target: "podimo",
+                    "podcast {podcast_id}: stopped after {MAX_EPISODE_PAGES} pages"
+                );
+                break true;
             }
             offset += page_episodes_len;
         };
