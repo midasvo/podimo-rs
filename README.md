@@ -97,6 +97,12 @@ need:
 | `DEBUG` | `false` | Logs podimo-rs's debug messages, and every setting at startup. |
 | `RUST_LOG` | – | Log filter ([`EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax) replacing the defaults. hyper, reqwest, h2 and rustls stay at `warn` unless it names them. |
 
+A setting with a wrong value stops startup with a message naming it. Booleans
+accept `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`, `t`/`f` and `y`/`n` in any
+case; an empty value means the default. Cache times are whole seconds, at most
+10 years. `PODIMO_HOSTNAME` is a host name with an optional port, without a
+scheme or path.
+
 Login tokens give full access to a Podimo account. They are cached on disk
 unless `STORE_TOKENS_ON_DISK=false`; delete `CACHE_DIR` to forget them.
 Passwords are never logged.

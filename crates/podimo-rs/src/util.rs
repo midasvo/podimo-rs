@@ -114,7 +114,7 @@ pub(crate) fn request_base_url(
 
 /// Host names, IPv4/IPv6 literals and ports only; anything else (quotes,
 /// slashes, whitespace) is ignored so it can't reshape the links.
-fn is_plausible_authority(host: &str) -> bool {
+pub(crate) fn is_plausible_authority(host: &str) -> bool {
     host.len() <= 255
         && host
             .bytes()

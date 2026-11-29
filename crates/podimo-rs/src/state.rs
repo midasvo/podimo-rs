@@ -49,9 +49,14 @@ impl AppState {
             .user_agent("Podimo/2.45.1 build 566/Android 33");
 
         if let Some(proxy) = &config.http_proxy {
+            // Don't print the value: a proxy URL can contain a password. The
+            // error may carry the URL too, hence `without_url`.
             match reqwest::Proxy::https(proxy) {
                 Ok(p) => builder = builder.proxy(p),
-                Err(err) => tracing::warn!(target: "podimo", "ignoring invalid HTTP_PROXY: {err}"),
+                Err(err) => anyhow::bail!(
+                    "HTTP_PROXY is not a valid proxy URL: {}",
+                    err.without_url()
+                ),
             }
         }
         let scraper = builder.build()?;
