@@ -273,7 +273,23 @@ where
         fs::create_dir_all(parent).await?;
     }
     let bytes = serde_json::to_vec(entry)?;
-    fs::write(path, bytes).await
+    // Write a temp file next to the target, then rename it over the target:
+    // a rename within one directory replaces the file atomically, so readers
+    // see either the old entry or the new one, never a partial write.
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!("{file_name}.{}.tmp", crate::util::random_hex_id(8)));
+    let result = async {
+        fs::write(&tmp, &bytes).await?;
+        fs::rename(&tmp, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp).await;
+    }
+    result
 }
 
 /// Where 1.2.0 and earlier kept their entries, as bincode `.bin` files.
@@ -440,6 +456,81 @@ mod tests {
             restart_round_trip(Arc::clone(&podcast)).await,
             Some(podcast)
         );
+    }
+
+    #[tokio::test]
+    async fn insert_leaves_no_temp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let cache: TtlCache<String> =
+            TtlCache::new("test", Some(dir.clone()), Duration::from_secs(60)).await;
+        cache.insert("k".into(), "v".into()).await;
+
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["k.json".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_inserts_of_one_key_leave_a_readable_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let cache: TtlCache<String> =
+            TtlCache::new("test", Some(dir.clone()), Duration::from_secs(60)).await;
+
+        let mut tasks = Vec::new();
+        for i in 0..50u32 {
+            let cache = cache.clone();
+            let digit = char::from_digit(i % 10, 10).unwrap();
+            tasks.push(tokio::spawn(async move {
+                let value: String = std::iter::repeat_n(digit, 100_000).collect();
+                cache.insert("same".into(), value).await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        // A new cache on the same directory, as after a restart: the file
+        // must hold one complete value, not a mix of several writes.
+        let c2: TtlCache<String> =
+            TtlCache::new("test", Some(dir.clone()), Duration::from_secs(60)).await;
+        let value = c2.get("same").await.expect("file should be readable");
+        assert_eq!(value.len(), 100_000);
+        let first = value.chars().next().unwrap();
+        assert!(
+            value.chars().all(|c| c == first),
+            "value is a mix of writes"
+        );
+
+        let leftover: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "temp files left behind: {leftover:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_keeps_the_old_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let cache: TtlCache<String> =
+            TtlCache::new("test", Some(dir.clone()), Duration::from_secs(60)).await;
+        cache.insert("k".into(), "old".into()).await;
+
+        // `k.json` is a regular file, so nothing can be created under it.
+        let entry = Entry {
+            expiry: now_secs() + 60,
+            value: "new".to_string(),
+        };
+        let bad = dir.join("k.json").join("x.json");
+        assert!(write_entry(&bad, &entry).await.is_err());
+
+        let c2: TtlCache<String> = TtlCache::new("test", Some(dir), Duration::from_secs(60)).await;
+        assert_eq!(c2.get_stale("k").await, Some(Hit::Fresh("old".into())));
     }
 
     #[tokio::test]
