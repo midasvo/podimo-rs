@@ -95,12 +95,18 @@ pub async fn url_head_info(
     match error_status {
         Some(status) => {
             tracing::info!(target: "podimo", "HEAD probe for {episode_id} answered {status}; length unknown");
-            Ok(HeadInfo {
-                content_length: "0".into(),
-                content_type: content_type(url, None),
-            })
+            Ok(unknown_head_info(url))
         }
         None => Err(last_err.expect("no response, so every attempt was a request error")),
+    }
+}
+
+/// What to use when the size of `url` can't be found out: length `"0"`,
+/// the conventional unknown enclosure length, and a guessed media type.
+pub fn unknown_head_info(url: &str) -> HeadInfo {
+    HeadInfo {
+        content_length: "0".into(),
+        content_type: content_type(url, None),
     }
 }
 

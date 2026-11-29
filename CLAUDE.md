@@ -174,6 +174,10 @@ caches only 2xx answers. It retries a 5xx like a timeout or connection error,
 but not another error status. When the probe fails it returns the expired
 `head` entry, since a stale size beats a failed probe. Without one, an error
 status gives length `0` (not cached) and no answer at all an error.
+The feed renderers never drop an episode over that: they fall back to the
+expired entry or length `0`, and all probes of one feed together get 20 s
+(`HEAD_PROBE_BUDGET`) before the rest are reported as unknown. An audiobook
+feed does the same instead of answering 500.
 `STORE_TOKENS_ON_DISK=false` keeps tokens in memory only.
 Startup deletes the bincode files that 1.2.0 and earlier left in
 `<CACHE_DIR>/*_cache/`.

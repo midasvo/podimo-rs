@@ -10,9 +10,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use podimo_rs::cache::{HeadInfo, TtlCache};
 use podimo_rs::podimo::hls::StreamFormat;
-use podimo_rs::podimo::rss::{audiobook_to_rss, podcasts_to_rss, StreamLinks};
+use podimo_rs::podimo::rss::{
+    audiobook_to_rss, podcasts_to_rss, podcasts_to_rss_with_budget, StreamLinks,
+};
 use reqwest::Client;
 use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn fixed_payload() -> serde_json::Value {
     json!({
@@ -653,4 +657,109 @@ async fn audiobook_to_rss_renders_rfc822_pub_date_with_correct_weekday() {
         rss.contains("<pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>"),
         "want a real RFC 822 date built from the year: {rss}"
     );
+}
+
+/// A media host that never answers a HEAD in time.
+async fn stalled_media_host() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/stalled.mp3"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    server
+}
+
+fn payload_with_three_episodes_on(server: &MockServer) -> serde_json::Value {
+    let mut payload = fixed_payload();
+    let episodes = payload["episodes"].as_array_mut().unwrap();
+    let mut third = episodes[1].clone();
+    third["id"] = json!("ep3");
+    third["title"] = json!("Episode 3");
+    episodes.push(third);
+    for (i, ep) in episodes.iter_mut().enumerate() {
+        ep["audio"]["url"] = json!(format!("{}/stalled.mp3?n={i}", server.uri()));
+    }
+    payload
+}
+
+async fn render_with_budget(
+    payload: &serde_json::Value,
+    head_cache: &TtlCache<HeadInfo>,
+) -> String {
+    let scraper = Client::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        podcasts_to_rss_with_budget(
+            payload,
+            "podcast-uuid",
+            "nl-NL",
+            false,
+            None,
+            StreamLinks {
+                base_url: "http://proxy.test",
+                format: StreamFormat::Mp3,
+            },
+            &scraper,
+            head_cache,
+            Duration::from_millis(300),
+        ),
+    )
+    .await
+    .expect("the feed must not wait for stalled HEAD probes")
+    .expect("render")
+}
+
+#[tokio::test]
+async fn a_stalled_media_host_does_not_stall_the_feed() {
+    let server = stalled_media_host().await;
+    let head_cache = stub_head_cache_for(&[], "0", "audio/mpeg").await;
+
+    let rss = render_with_budget(&payload_with_three_episodes_on(&server), &head_cache).await;
+
+    assert_eq!(rss.matches("<item>").count(), 3, "all items kept: {rss}");
+    assert_eq!(rss.matches("length=\"0\"").count(), 3, "{rss}");
+}
+
+#[tokio::test]
+async fn an_expired_size_is_used_when_the_budget_runs_out() {
+    let server = stalled_media_host().await;
+    let head_cache = stub_head_cache_for(&[], "0", "audio/mpeg").await;
+    head_cache
+        .insert_with_ttl(
+            "ep2".to_string(),
+            HeadInfo {
+                content_length: "4242".into(),
+                content_type: "audio/mpeg".into(),
+            },
+            Duration::ZERO,
+        )
+        .await;
+
+    let rss = render_with_budget(&payload_with_three_episodes_on(&server), &head_cache).await;
+
+    assert_eq!(rss.matches("<item>").count(), 3, "{rss}");
+    assert_eq!(rss.matches("length=\"4242\"").count(), 1, "{rss}");
+    assert_eq!(rss.matches("length=\"0\"").count(), 2, "{rss}");
+}
+
+#[tokio::test]
+async fn an_audiobook_feed_survives_a_failed_probe() {
+    let head_cache = stub_head_cache_for(&[], "0", "audio/mpeg").await;
+    let scraper = Client::new();
+
+    let rss = audiobook_to_rss(
+        &fixed_audiobook_payload(),
+        "http://127.0.0.1:1/book.mp3",
+        "abuid",
+        "nl-NL",
+        false,
+        &scraper,
+        &head_cache,
+    )
+    .await
+    .expect("a failed probe must not fail the feed");
+
+    assert!(rss.contains("length=\"0\""), "{rss}");
+    assert!(rss.contains("type=\"audio/mpeg\""), "{rss}");
 }
