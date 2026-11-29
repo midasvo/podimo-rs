@@ -113,8 +113,11 @@ of ~10 s MPEG-TS segments with AAC-LC. There is no progressive file upstream.
 - `/stream` has no auth, since the signed URL is the credential, but only
   accepts https `.m3u8` URLs on `*.podimo.com`. The variant and segment URLs
   in the playlists, and any redirect target, must be https on `*.podimo.com`
-  too. It takes the highest-bandwidth variant, fetches segments with retries,
-  demuxes TS to ADTS and pipes that into ffmpeg's stdin.
+  too. It takes the highest-bandwidth variant, fetches playlists and segments
+  with 3 attempts each (`hls::fetch_bytes`; a 4xx other than 408/429 is not
+  retried), demuxes TS to ADTS and pipes that into ffmpeg's stdin. When Podimo
+  refuses a link for good (usually an expired signature), the answer is 404
+  "Podimo no longer serves this link", not 503.
 - At most 16 `/stream` bodies or file preparations run at once, of any format,
   and at most 4 of them are MP3 encodes. A request that doesn't get a slot
   within 10 s gets 503 with `Retry-After: 30`. HEAD takes no slot.

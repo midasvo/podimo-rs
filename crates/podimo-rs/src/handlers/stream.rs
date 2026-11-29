@@ -136,9 +136,8 @@ async fn prepare_m4a(
         .await
         .map_err(|err| match *err {
             HlsError::Busy => start_failed(episode_id, HlsError::Busy),
-            HlsError::Upstream(_) | HlsError::Unsupported(_) => {
-                tracing::warn!(target: "podimo::stream", "stream {episode_id}: {err}");
-                AppError::UpstreamUnavailable(err.to_string()).into_response()
+            HlsError::Rejected { .. } | HlsError::Upstream(_) | HlsError::Unsupported(_) => {
+                upstream_failed(episode_id, &err)
             }
             _ => AppError::Internal(format!("stream {episode_id}: {err}")).into_response(),
         })
@@ -246,6 +245,24 @@ fn check_episode_id(id: &str) -> Result<(), Response> {
     }
 }
 
+/// The response when the audio can't be fetched from Podimo before any
+/// byte went out: 404 when Podimo refused the link for good (an expired
+/// signature), 503 for anything a retry might fix.
+fn upstream_failed(episode_id: &str, err: &HlsError) -> Response {
+    tracing::warn!(target: "podimo::stream", "stream {episode_id}: {err}");
+    match err {
+        HlsError::Rejected { status, .. } => (
+            StatusCode::NOT_FOUND,
+            format!(
+                "Podimo no longer serves this link (upstream status {status}). \
+                 Refresh the feed to get a new one."
+            ),
+        )
+            .into_response(),
+        _ => AppError::UpstreamUnavailable(err.to_string()).into_response(),
+    }
+}
+
 /// Vet `src` and fetch its playlists down to the segment list.
 #[allow(clippy::result_large_err)]
 async fn resolve(state: &AppState, episode_id: &str, src: &str) -> Result<Vec<Url>, Response> {
@@ -253,10 +270,7 @@ async fn resolve(state: &AppState, episode_id: &str, src: &str) -> Result<Vec<Ur
         .map_err(|err| AppError::BadRequest(err.to_string()).into_response())?;
     let segments = hls::resolve_segments(&state.scraper, &src)
         .await
-        .map_err(|err| {
-            tracing::warn!(target: "podimo::stream", "stream {episode_id}: {err}");
-            AppError::UpstreamUnavailable(err.to_string()).into_response()
-        })?;
+        .map_err(|err| upstream_failed(episode_id, &err))?;
     tracing::info!(target: "podimo::stream", "stream {episode_id}: resolved {} segments", segments.len());
     Ok(segments)
 }
@@ -364,6 +378,27 @@ mod tests {
     use super::*;
 
     const EPISODE: &str = "71672e78-7a1a-4725-9f89-c3def125e22f";
+
+    #[tokio::test]
+    async fn upstream_failed_tells_refused_links_from_outages() {
+        let rejected = HlsError::Rejected {
+            status: 403,
+            location: "cdn.podimo.com/seg.ts".into(),
+        };
+        let response = upstream_failed(EPISODE, &rejected);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            body.contains("status 403") && body.contains("Refresh the feed"),
+            "{body}"
+        );
+
+        let response = upstream_failed(EPISODE, &HlsError::Upstream("boom".into()));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 
     async fn serve(file: &EpisodeFile, range: Option<&str>) -> (Response, Vec<u8>) {
         let mut request = Request::builder().uri(format!("/stream/token/{EPISODE}.m4a"));

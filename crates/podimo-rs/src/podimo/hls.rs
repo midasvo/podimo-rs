@@ -75,6 +75,10 @@ pub enum HlsError {
     InvalidSource(&'static str),
     #[error("upstream: {0}")]
     Upstream(String),
+    /// Podimo refused the request (a 4xx other than 408 and 429): retrying
+    /// the same URL won't help. Usually an expired signature.
+    #[error("upstream refused the request with status {status} ({location})")]
+    Rejected { status: u16, location: String },
     #[error("unsupported stream: {0}")]
     Unsupported(String),
     #[error("demux: {0}")]
@@ -539,21 +543,18 @@ async fn read_tail(mut stream: impl AsyncRead + Unpin) -> String {
 }
 
 async fn fetch_text(client: &Client, url: &Url) -> Result<String, HlsError> {
-    let resp = client
-        .get(url.clone())
-        .timeout(FETCH_TIMEOUT)
-        .send()
-        .await
-        .map_err(|err| HlsError::Upstream(describe(err)))?;
-    check_redirect(url, &resp)?;
-    resp.error_for_status()
-        .map_err(|err| HlsError::Upstream(describe(err)))?
-        .text()
-        .await
-        .map_err(|err| HlsError::Upstream(describe(err)))
+    let bytes = fetch_bytes(client, url, FETCH_TIMEOUT).await?;
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| HlsError::Unsupported("playlist is not UTF-8".into()))
 }
 
 async fn fetch_segment(client: &Client, url: &Url, timeout: Duration) -> Result<Bytes, HlsError> {
+    fetch_bytes(client, url, timeout).await
+}
+
+/// GET `url` with up to `SEGMENT_RETRIES` attempts. A 4xx other than 408 and
+/// 429 fails at once as `Rejected`, since the same URL gets the same answer.
+async fn fetch_bytes(client: &Client, url: &Url, timeout: Duration) -> Result<Bytes, HlsError> {
     let mut last_err = None;
     for attempt in 0..SEGMENT_RETRIES {
         if attempt > 0 {
@@ -564,6 +565,15 @@ async fn fetch_segment(client: &Client, url: &Url, timeout: Duration) -> Result<
             Ok(resp) => {
                 // Not worth a retry: the same URL redirects the same way.
                 check_redirect(url, &resp)?;
+                let status = resp.status();
+                if status.is_client_error() && !matches!(status.as_u16(), 408 | 429) {
+                    // Host and path only: the query is the signature.
+                    let at = resp.url();
+                    return Err(HlsError::Rejected {
+                        status: status.as_u16(),
+                        location: format!("{}{}", at.host_str().unwrap_or("?"), at.path()),
+                    });
+                }
                 match resp.error_for_status() {
                     Ok(resp) => resp.bytes().await,
                     Err(err) => Err(err),
@@ -577,7 +587,7 @@ async fn fetch_segment(client: &Client, url: &Url, timeout: Duration) -> Result<
                 let msg = describe(err);
                 tracing::warn!(
                     target: "podimo::hls",
-                    "segment fetch failed (attempt {}/{SEGMENT_RETRIES}): {msg}",
+                    "fetch failed (attempt {}/{SEGMENT_RETRIES}): {msg}",
                     attempt + 1,
                 );
                 last_err = Some(msg);
@@ -946,6 +956,76 @@ mod tests {
         assert!(matches!(err, HlsError::InvalidSource(_)), "{err}");
         let err = fetch_text(&client, &url("/moved.ts")).await.unwrap_err();
         assert!(matches!(err, HlsError::InvalidSource(_)), "{err}");
+    }
+
+    /// Mock server whose `/p` answers `status` for the first `fail_first`
+    /// requests and a tiny playlist after that.
+    async fn flaky_server(status: u16, fail_first: usize) -> (wiremock::MockServer, Url) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
+
+        struct Flaky(AtomicUsize, usize, u16);
+        impl Respond for Flaky {
+            fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+                if self.0.fetch_add(1, Ordering::SeqCst) < self.1 {
+                    ResponseTemplate::new(self.2)
+                } else {
+                    ResponseTemplate::new(200).set_body_bytes(b"#EXTM3U\n".to_vec())
+                }
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(path("/p"))
+            .respond_with(Flaky(AtomicUsize::new(0), fail_first, status))
+            .mount(&server)
+            .await;
+        let url = Url::parse(&format!("{}/p?Signature=SECRET", server.uri())).unwrap();
+        (server, url)
+    }
+
+    #[tokio::test]
+    async fn playlist_fetch_retries_a_server_error() {
+        let (server, url) = flaky_server(503, 1).await;
+        let text = fetch_text(&Client::new(), &url).await.unwrap();
+        assert_eq!(text, "#EXTM3U\n");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_segment_is_not_retried() {
+        let (server, url) = flaky_server(403, usize::MAX).await;
+        let started = std::time::Instant::now();
+        let err = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HlsError::Rejected { status: 403, .. }),
+            "{err}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn a_failing_segment_is_tried_three_times() {
+        let (server, url) = flaky_server(500, usize::MAX).await;
+        let err = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlsError::Upstream(_)), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn rejected_does_not_show_the_signature() {
+        let (_server, url) = flaky_server(403, usize::MAX).await;
+        let err = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("/p"), "{text}");
     }
 
     #[tokio::test]
