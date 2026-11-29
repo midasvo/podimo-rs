@@ -39,3 +39,40 @@ pub async fn app(state: AppState) -> anyhow::Result<Router> {
 
     Ok(router)
 }
+
+/// Serve `app` on `listener` until `shutdown` resolves, then give open
+/// connections `grace` to finish before returning anyway.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    grace: std::time::Duration,
+) -> std::io::Result<()> {
+    let (signalled_tx, mut signalled_rx) = tokio::sync::watch::channel(false);
+    let signal = async move {
+        shutdown.await;
+        let _ = signalled_tx.send(true);
+    };
+    let server = async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(signal)
+            .await
+    };
+    let grace_over = async move {
+        // Resolves `grace` after the shutdown signal; never without one.
+        if signalled_rx.wait_for(|signalled| *signalled).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        result = server => result,
+        () = grace_over => {
+            tracing::warn!(
+                target: "podimo",
+                "connections still open {grace:?} after the shutdown signal; closing them"
+            );
+            Ok(())
+        }
+    }
+}
