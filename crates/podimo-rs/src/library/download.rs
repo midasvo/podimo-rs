@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use once_cell::sync::Lazy;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
 
 use crate::cache::Caches;
 use crate::config::Config;
@@ -18,6 +20,11 @@ use crate::podimo::PodimoClient;
 /// numbers without thrashing the write lock for every chunk.
 const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Audiobooks downloading at the same time. The rest wait as `Queued`.
+const MAX_CONCURRENT_DOWNLOADS: usize = 2;
+
+static DOWNLOAD_SLOTS: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
+
 /// Spawned download task. Owns the work of:
 ///   1. Re-minting the short-lived signed audio URL (and a cover URL from meta).
 ///   2. Streaming the audio to `audio.mp3.partial`, then atomically renaming.
@@ -25,8 +32,8 @@ const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 ///   4. Marking the entry `Done` or `Failed`.
 ///
 /// Errors don't propagate — they're recorded on the entry. The library is
-/// already in `Queued` state when this is called; we set `Downloading` once
-/// the first GraphQL hop succeeds.
+/// already in `Queued` state when this is called; it stays there until one of
+/// the `MAX_CONCURRENT_DOWNLOADS` slots is free, then we set `Downloading`.
 pub async fn run(
     library: Library,
     podimo: PodimoClient,
@@ -36,6 +43,14 @@ pub async fn run(
     audiobook_id: String,
     cover_url: Option<String>,
 ) {
+    tracing::info!(target: "podimo::library", "queued download for audiobook {audiobook_id}");
+    // Held until this function returns. The entry stays `Queued` meanwhile,
+    // and `perform` asks for the signed audio URL only once it has a slot, so
+    // the URL can't expire in the queue.
+    let _slot = DOWNLOAD_SLOTS
+        .acquire()
+        .await
+        .expect("the semaphore is never closed");
     tracing::info!(target: "podimo::library", "starting download for audiobook {audiobook_id}");
     let start = Instant::now();
     let result = perform(

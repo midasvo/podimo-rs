@@ -490,11 +490,26 @@ async fn index_shows_library_link_when_enabled() {
 /// audio query returns an audio URL hosted here too, so nothing in this test
 /// reaches the real Podimo.
 async fn install_retry_upstream_mock(server: &MockServer) {
+    install_upstream_mock_with_audio(
+        server,
+        ResponseTemplate::new(200).set_body_bytes(b"audio-bytes".to_vec()),
+    )
+    .await;
+}
+
+/// `install_retry_upstream_mock` with the given response for the audio file.
+async fn install_upstream_mock_with_audio(server: &MockServer, audio: ResponseTemplate) {
     Mock::given(method("GET"))
         .and(path("/audio.mp3"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"audio-bytes".to_vec()))
+        .respond_with(audio)
         .mount(server)
         .await;
+    install_graphql_mock(server, format!("{}/audio.mp3", server.uri())).await;
+}
+
+/// The GraphQL half of `install_retry_upstream_mock`, plus the cover, with
+/// the short-lived audio query answering `audio_url`.
+async fn install_graphql_mock(server: &MockServer, audio_url: String) {
     Mock::given(method("GET"))
         .and(path("/cover.jpg"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(b"cover-bytes".to_vec()))
@@ -502,7 +517,6 @@ async fn install_retry_upstream_mock(server: &MockServer) {
         .await;
 
     let cover_url = format!("{}/cover.jpg", server.uri());
-    let audio_url = format!("{}/audio.mp3", server.uri());
     Mock::given(method("POST"))
         .and(path("/graphql"))
         .respond_with(move |req: &wiremock::Request| {
@@ -573,17 +587,7 @@ async fn retry_failed_download_completes_against_mock_upstream() {
     assert_eq!(resp.status(), 200, "redirect should resolve to /library");
 
     // The download runs in a spawned background task; poll until it settles.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let entry = loop {
-        let entry = library.get(id).await.unwrap();
-        if !matches!(entry.status, Status::Queued | Status::Downloading) {
-            break entry;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("retry did not finish within 5s (last seen: {entry:?})");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let entry = wait_until_settled(library, id).await;
 
     assert_eq!(entry.status, Status::Done, "unexpected status: {entry:?}");
     assert!(
@@ -756,5 +760,90 @@ async fn add_takes_a_bare_uuid_as_an_audiobook() {
     let body = resp.text().await.unwrap();
     assert!(!body.contains("looks like a podcast"), "{body}");
     assert!(body.contains("Login failed"), "{body}");
+    handle.abort();
+}
+
+/// Polls `id` until it is neither `Queued` nor `Downloading`.
+async fn wait_until_settled(library: &podimo_rs::library::Library, id: &str) -> LibraryEntry {
+    // Generous: the download slots are shared with every other test in this
+    // file that downloads, and resumes back off for 2 s.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let entry = library.get(id).await.unwrap();
+        if !matches!(entry.status, Status::Queued | Status::Downloading) {
+            return entry;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("download did not finish within 30s (last seen: {entry:?})");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn only_two_books_download_at_once() {
+    let server = MockServer::start().await;
+    install_upstream_mock_with_audio(
+        &server,
+        ResponseTemplate::new(200)
+            .set_body_bytes(b"audio-bytes".to_vec())
+            .set_delay(Duration::from_millis(800)),
+    )
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    std::mem::forget(tmp);
+    let config = make_test_config_with_graphql_url(dir, format!("{}/graphql", server.uri()));
+    let (addr, handle, state) = boot_with_config(config).await;
+
+    let library = state.library.as_ref().unwrap();
+    let ids = [
+        "a0000000-0000-0000-0000-000000000001",
+        "a0000000-0000-0000-0000-000000000002",
+        "a0000000-0000-0000-0000-000000000003",
+        "a0000000-0000-0000-0000-000000000004",
+    ];
+    for (n, id) in ids.iter().enumerate() {
+        let mut entry = sample(id, Status::Failed);
+        entry.author = format!("Author {n}");
+        library.add(entry).await.unwrap();
+    }
+    for id in ids {
+        let resp = http_client()
+            .post(format!("http://{addr}/library/{id}/retry"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "redirect should resolve to /library");
+    }
+
+    // Other tests in this file share the two slots, so allow for them.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut saw_queued = false;
+    loop {
+        let entries = library.list().await;
+        let downloading = entries
+            .iter()
+            .filter(|e| e.status == Status::Downloading)
+            .count();
+        assert!(
+            downloading <= 2,
+            "{downloading} downloads at once: {entries:?}"
+        );
+        saw_queued |= entries.iter().any(|e| e.status == Status::Queued);
+        if entries.iter().all(|e| e.status == Status::Done) {
+            break;
+        }
+        assert!(
+            !entries.iter().any(|e| e.status == Status::Failed),
+            "a download failed: {entries:?}"
+        );
+        if tokio::time::Instant::now() >= deadline {
+            panic!("downloads did not finish within 30s: {entries:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_queued, "no entry was ever seen waiting in Queued");
     handle.abort();
 }
