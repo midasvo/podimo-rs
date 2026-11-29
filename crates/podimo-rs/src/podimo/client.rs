@@ -15,6 +15,11 @@ use crate::util::{generate_headers, is_correct_email, random_flyer_id, token_key
 /// Episodes per `podcastEpisodes` page.
 const PAGE_MAX: usize = 100;
 
+/// Attempts per GraphQL call, the first one included.
+const GRAPHQL_ATTEMPTS: u32 = 3;
+/// Wait before the second attempt; doubled before the third.
+const GRAPHQL_RETRY_DELAY: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Error)]
 pub enum ClientError {
     /// Bad credentials. Maps to 401.
@@ -501,23 +506,48 @@ async fn post_graphql(
     let body = Body { query, variables };
 
     let url = graphql_request_url(config);
-    let response = build_request(scraper, &url, headers, &body).await?;
-
-    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(ClientError::Unauthorized(format!(
-            "Podimo returned status 401 (target host: {})",
-            host_only(&url),
-        )));
-    }
-    if !response.status().is_success() {
-        // Don't leak proxy API keys in the URL — log the configured destination
-        // host, never the formatted SCRAPER_API/ZENROWS_API URL that includes the key.
-        return Err(ClientError::Upstream(format!(
-            "Podimo returned status {} (target host: {})",
-            response.status(),
-            host_only(&url),
-        )));
-    }
+    // Timeouts, connection errors, 5xx and 429 are retried; any other answer
+    // won't change on a second try, and a wrong password must stay one login.
+    let mut attempt = 1;
+    let response = loop {
+        // Don't leak proxy API keys in the URL — errors and logs name the
+        // configured destination host, never the formatted SCRAPER_API /
+        // ZENROWS_API URL that includes the key.
+        let reason = match build_request(scraper, &url, headers, &body).await {
+            Ok(response) => {
+                let status = response.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    return Err(ClientError::Unauthorized(format!(
+                        "Podimo returned status 401 (target host: {})",
+                        host_only(&url),
+                    )));
+                }
+                if status.is_success() {
+                    break response;
+                }
+                let reason = format!(
+                    "Podimo returned status {status} (target host: {})",
+                    host_only(&url),
+                );
+                if !(status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS) {
+                    return Err(ClientError::Upstream(reason));
+                }
+                reason
+            }
+            // From `describe_reqwest_error`: no URL in it.
+            Err(ClientError::Upstream(reason)) => reason,
+            Err(err) => return Err(err),
+        };
+        if attempt >= GRAPHQL_ATTEMPTS {
+            return Err(ClientError::Upstream(reason));
+        }
+        tracing::warn!(
+            target: "podimo",
+            "GraphQL call failed (attempt {attempt}/{GRAPHQL_ATTEMPTS}), retrying: {reason}"
+        );
+        tokio::time::sleep(GRAPHQL_RETRY_DELAY * 2u32.pow(attempt - 1)).await;
+        attempt += 1;
+    };
 
     let body: Value = response.json().await.map_err(|e| {
         ClientError::Upstream(format!("invalid JSON: {}", describe_reqwest_error(e)))

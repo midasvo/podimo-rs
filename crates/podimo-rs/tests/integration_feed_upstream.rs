@@ -967,6 +967,131 @@ async fn a_listing_fetch_survives_the_client_leaving() {
     handle.abort();
 }
 
+/// Logs in like `login_response`; the first episodes query is answered with
+/// `first`, later ones with `fake_episodes_payload()`. Returns the number of
+/// episode queries so far.
+async fn install_failing_once_mock(
+    server: &MockServer,
+    first: fn() -> ResponseTemplate,
+) -> Arc<AtomicUsize> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            if let Some(resp) = login_response(&body) {
+                return resp;
+            }
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                first()
+            } else {
+                ResponseTemplate::new(200).set_body_json(fake_episodes_payload())
+            }
+        })
+        .mount(server)
+        .await;
+    calls
+}
+
+#[tokio::test]
+async fn a_transient_graphql_failure_is_retried() {
+    let server = MockServer::start().await;
+    let calls = install_failing_once_mock(&server, || ResponseTemplate::new(502)).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    seed_token_and_head(&state, "token-a@b.com").await;
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_429_is_retried() {
+    let server = MockServer::start().await;
+    let calls = install_failing_once_mock(&server, || ResponseTemplate::new(429)).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    seed_token_and_head(&state, "token-a@b.com").await;
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn graphql_errors_are_not_retried() {
+    let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            if let Some(resp) = login_response(&body) {
+                return resp;
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "errors": [{ "message": "upstream down" }]
+            }))
+        })
+        .mount(&server)
+        .await;
+    // No cached token: the request logs in itself, so the error isn't taken
+    // for a rejected token and retried after a second login either.
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 500);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_wrong_password_is_tried_once() {
+    let server = MockServer::start().await;
+    let logins = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&logins);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let query = body["query"].as_str().unwrap_or("");
+            if query.contains("AuthorizationAuthorize") {
+                counter.fetch_add(1, Ordering::SeqCst);
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "errors": [{ "message": "Invalid credentials" }],
+                    "data": null
+                }));
+            }
+            login_response(&body).unwrap_or_else(|| ResponseTemplate::new(500))
+        })
+        .mount(&server)
+        .await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    let resp = http_client()
+        .get(format!("http://{addr}/feed/{PODCAST_ID}.xml"))
+        .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "wrong"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    handle.abort();
+}
+
 #[tokio::test]
 async fn local_credentials_log_in_with_the_configured_region_and_locale() {
     let server = MockServer::start().await;
