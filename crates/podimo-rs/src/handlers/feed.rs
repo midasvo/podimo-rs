@@ -8,8 +8,9 @@ use axum::Router;
 use std::collections::HashMap;
 
 use crate::error::AppError;
-use crate::handlers::auth::authorize_request;
+use crate::handlers::auth::{authorize_request, Authorized};
 use crate::podimo::rss::StreamLinks;
+use crate::podimo::ClientError;
 use crate::state::AppState;
 use crate::util::{amp_arg, request_base_url};
 
@@ -44,28 +45,84 @@ async fn serve(
         None => None,
     };
 
-    let auth =
+    let mut auth =
         match authorize_request(&state, &params, &req_headers, &uri, podcast_id, "podcast").await {
             Ok(a) => a,
             Err(resp) => return resp,
         };
 
-    let payload = match auth
-        .client
-        .get_podcasts(
-            &state.scraper,
-            &state.config,
-            podcast_id,
-            limit,
-            &state.caches.podcasts,
-        )
-        .await
-    {
+    // The listing is fetched in its own task, so it is finished and cached
+    // even when the client gives up first: a large show can take longer than
+    // a podcatcher waits, and its retry then finds the listing ready. One
+    // fetch per account and show at a time; `get_podcasts` checks the cache
+    // first, so a request that waited gets the listing the other one cached.
+    let fetch = |auth: &Authorized| {
+        let client = auth.client.clone();
+        let state = state.clone();
+        let podcast_id = podcast_id.to_string();
+        tokio::spawn(async move {
+            let _guard = state
+                .locks
+                .lock(&format!("podcasts:{}:{podcast_id}", client.key))
+                .await;
+            client
+                .get_podcasts(
+                    &state.scraper,
+                    &state.config,
+                    &podcast_id,
+                    limit,
+                    &state.caches.podcasts,
+                )
+                .await
+        })
+    };
+    let mut result = match fetch(&auth).await {
+        Ok(result) => result,
+        Err(err) => {
+            return AppError::Internal(format!("fetch podcasts task: {err}")).into_response()
+        }
+    };
+    if let Err(err) = &result {
+        // A cached token upstream no longer takes: log in again and retry
+        // once, rather than fail this request and fix only the next one.
+        if !err.is_not_found() && auth.relogin_after(&state, err).await {
+            result = match fetch(&auth).await {
+                Ok(result) => result,
+                Err(err) => {
+                    return AppError::Internal(format!("fetch podcasts task: {err}"))
+                        .into_response()
+                }
+            };
+        }
+    }
+
+    let payload = match result {
         Ok(v) => v,
         Err(err) if err.is_not_found() => return AppError::NotFound.into_response(),
         Err(err) => {
-            auth.forget_token_after(&state, &err).await;
-            return AppError::Internal(format!("fetch podcasts: {err}")).into_response();
+            // The signed stream URLs in an expired listing may no longer
+            // work, but a feed that still parses keeps the subscription and
+            // the episodes already downloaded intact, and the next refresh
+            // that gets through replaces it.
+            match auth
+                .client
+                .get_podcasts_stale(podcast_id, limit, &state.caches.podcasts)
+                .await
+            {
+                Some(stale) => {
+                    tracing::warn!(
+                        target: "podimo::feed",
+                        "serving the expired listing for {podcast_id}: {err}"
+                    );
+                    stale
+                }
+                None if matches!(err, ClientError::Upstream(_)) => {
+                    return AppError::UpstreamUnavailable(err.to_string()).into_response();
+                }
+                None => {
+                    return AppError::Internal(format!("fetch podcasts: {err}")).into_response();
+                }
+            }
         }
     };
 
@@ -83,6 +140,7 @@ async fn serve(
     let stream_links = StreamLinks {
         base_url: &stream_base_url,
         format: state.config.stream_format,
+        sources: &state.sources,
     };
     match crate::podimo::rss::podcasts_to_rss(
         &payload,

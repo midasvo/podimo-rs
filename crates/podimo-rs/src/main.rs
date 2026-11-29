@@ -1,9 +1,15 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use anyhow::Context;
 use podimo_rs::{app, config::Config, telemetry, AppState};
 use tokio::net::TcpListener;
 use tokio::signal;
+
+/// How long open connections get after the shutdown signal. Below Docker's
+/// default 10 s stop timeout, so the process exits by itself and its
+/// destructors run instead of being SIGKILLed.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -27,8 +33,11 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState::new(config).await?;
     let app = app(state).await?;
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    // Returning from `main` drops the tokio runtime, which cancels the
+    // remaining connection tasks. That drops the last `AppState` clones, and
+    // with them the episode `TempDir` (deleted) and the `kill_on_drop` ffmpeg
+    // children. Don't call `std::process::exit` here: it skips destructors.
+    podimo_rs::serve(listener, app, shutdown_signal(), SHUTDOWN_GRACE)
         .await
         .context("server crashed")?;
 

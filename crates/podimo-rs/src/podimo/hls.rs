@@ -75,6 +75,10 @@ pub enum HlsError {
     InvalidSource(&'static str),
     #[error("upstream: {0}")]
     Upstream(String),
+    /// Podimo refused the request (a 4xx other than 408 and 429): retrying
+    /// the same URL won't help. Usually an expired signature.
+    #[error("upstream refused the request with status {status} ({location})")]
+    Rejected { status: u16, location: String },
     #[error("unsupported stream: {0}")]
     Unsupported(String),
     #[error("demux: {0}")]
@@ -236,6 +240,65 @@ pub fn source_key(src: &Url) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// The `Expires` of a signed URL, in unix seconds, if it has a numeric one.
+/// Google Cloud CDN style signatures carry it as a query parameter.
+pub fn signature_expiry(src: &Url) -> Option<u64> {
+    src.query_pairs()
+        .find(|(name, _)| name.eq_ignore_ascii_case("expires"))
+        .and_then(|(_, value)| value.parse().ok())
+}
+
+/// `signature expired 120 s ago` or `signature valid for another 120 s` at
+/// unix time `now`, or `None` when `src` has no expiry. Only a number of
+/// seconds, never any part of the query string, so it is safe to log.
+pub fn signature_status(src: &Url, now: u64) -> Option<String> {
+    let expires = signature_expiry(src)?;
+    Some(if expires <= now {
+        format!("signature expired {} s ago", now - expires)
+    } else {
+        format!("signature valid for another {} s", expires - now)
+    })
+}
+
+/// The most recently seen signed playlist URL for each [`source_key`], so an
+/// enclosure link with an old signature can be served through a newer one.
+/// In memory only.
+#[derive(Clone, Debug)]
+pub struct SourceIndex(moka::sync::Cache<String, String>);
+
+impl Default for SourceIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SourceIndex {
+    pub fn new() -> Self {
+        Self(
+            moka::sync::Cache::builder()
+                .max_capacity(100_000)
+                .time_to_live(Duration::from_secs(7 * 24 * 3600))
+                .build(),
+        )
+    }
+
+    /// Remember `signed_url` as the newest for its playlist. Anything that
+    /// doesn't pass [`validate_source`] is ignored.
+    pub fn remember(&self, signed_url: &str) {
+        if let Ok(url) = validate_source(signed_url) {
+            self.0.insert(source_key(&url), signed_url.to_string());
+        }
+    }
+
+    /// The newest signed URL remembered for the playlist behind `src`. It is
+    /// validated again and must have the same [`source_key`] as `src`.
+    pub fn newest(&self, src: &Url) -> Option<Url> {
+        let key = source_key(src);
+        let url = validate_source(&self.0.get(&key)?).ok()?;
+        (source_key(&url) == key).then_some(url)
+    }
+}
+
 /// Fetch the playlist at `src` and return the segment URLs of its
 /// highest-bandwidth variant (or of `src` itself if it's a media playlist).
 pub async fn resolve_segments(client: &Client, src: &Url) -> Result<Vec<Url>, HlsError> {
@@ -334,6 +397,11 @@ fn aac_stream_with_timeout(
                 joined.map_err(|err| HlsError::Upstream(format!("segment task: {err}")))??;
             let mut out = Vec::with_capacity(segment.len());
             demuxer.push(&segment, &mut out)?;
+            // A segment is about 10 s of audio: an empty one would leave a
+            // silent gap in a file that looks complete.
+            if out.is_empty() {
+                return Err(HlsError::Demux("segment without audio"));
+            }
             Ok(Bytes::from(out))
         })
 }
@@ -539,21 +607,33 @@ async fn read_tail(mut stream: impl AsyncRead + Unpin) -> String {
 }
 
 async fn fetch_text(client: &Client, url: &Url) -> Result<String, HlsError> {
-    let resp = client
-        .get(url.clone())
-        .timeout(FETCH_TIMEOUT)
-        .send()
-        .await
-        .map_err(|err| HlsError::Upstream(describe(err)))?;
-    check_redirect(url, &resp)?;
-    resp.error_for_status()
-        .map_err(|err| HlsError::Upstream(describe(err)))?
-        .text()
-        .await
-        .map_err(|err| HlsError::Upstream(describe(err)))
+    let bytes = fetch_bytes(client, url, FETCH_TIMEOUT, |_| Ok(())).await?;
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| HlsError::Unsupported("playlist is not UTF-8".into()))
 }
 
+/// A segment body that can't be a whole MPEG-TS segment (empty, or cut off
+/// in the middle of a packet) counts as a failed attempt and is fetched again.
 async fn fetch_segment(client: &Client, url: &Url, timeout: Duration) -> Result<Bytes, HlsError> {
+    fetch_bytes(client, url, timeout, |body| {
+        if body.is_empty() || body.len() % TS_PACKET_LEN != 0 {
+            Err(format!("truncated segment ({} bytes)", body.len()))
+        } else {
+            Ok(())
+        }
+    })
+    .await
+}
+
+/// GET `url` with up to `SEGMENT_RETRIES` attempts. A 4xx other than 408 and
+/// 429 fails at once as `Rejected`, since the same URL gets the same answer.
+/// `check` vets a body that came through: an `Err` is a failed attempt.
+async fn fetch_bytes(
+    client: &Client,
+    url: &Url,
+    timeout: Duration,
+    check: fn(&Bytes) -> Result<(), String>,
+) -> Result<Bytes, HlsError> {
     let mut last_err = None;
     for attempt in 0..SEGMENT_RETRIES {
         if attempt > 0 {
@@ -564,6 +644,15 @@ async fn fetch_segment(client: &Client, url: &Url, timeout: Duration) -> Result<
             Ok(resp) => {
                 // Not worth a retry: the same URL redirects the same way.
                 check_redirect(url, &resp)?;
+                let status = resp.status();
+                if status.is_client_error() && !matches!(status.as_u16(), 408 | 429) {
+                    // Host and path only: the query is the signature.
+                    let at = resp.url();
+                    return Err(HlsError::Rejected {
+                        status: status.as_u16(),
+                        location: format!("{}{}", at.host_str().unwrap_or("?"), at.path()),
+                    });
+                }
                 match resp.error_for_status() {
                     Ok(resp) => resp.bytes().await,
                     Err(err) => Err(err),
@@ -571,18 +660,19 @@ async fn fetch_segment(client: &Client, url: &Url, timeout: Duration) -> Result<
             }
             Err(err) => Err(err),
         };
-        match result {
-            Ok(bytes) => return Ok(bytes),
-            Err(err) => {
-                let msg = describe(err);
-                tracing::warn!(
-                    target: "podimo::hls",
-                    "segment fetch failed (attempt {}/{SEGMENT_RETRIES}): {msg}",
-                    attempt + 1,
-                );
-                last_err = Some(msg);
-            }
-        }
+        let failure = match result {
+            Ok(bytes) => match check(&bytes) {
+                Ok(()) => return Ok(bytes),
+                Err(msg) => msg,
+            },
+            Err(err) => describe(err),
+        };
+        tracing::warn!(
+            target: "podimo::hls",
+            "fetch failed (attempt {}/{SEGMENT_RETRIES}): {failure}",
+            attempt + 1,
+        );
+        last_err = Some(failure);
     }
     Err(HlsError::Upstream(
         last_err.expect("loop ran at least once"),
@@ -638,8 +728,9 @@ pub struct TsDemuxer {
 }
 
 impl TsDemuxer {
-    /// Append the AAC payload carried in `data` (one or more whole TS
-    /// packets) to `out`.
+    /// Append the AAC payload carried in `data` to `out`. Expects whole TS
+    /// packets: a trailing partial packet is ignored, so the caller checks
+    /// the length (`fetch_segment` does).
     pub fn push(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), HlsError> {
         for packet in data.as_chunks::<TS_PACKET_LEN>().0 {
             if packet[0] != TS_SYNC_BYTE {
@@ -928,7 +1019,8 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(path("/seg.ts"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"#EXTM3U\n".to_vec()))
+            // One whole TS packet long, so `fetch_segment` accepts it.
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'#'; TS_PACKET_LEN]))
             .mount(&server)
             .await;
         let client = Client::new();
@@ -946,6 +1038,167 @@ mod tests {
         assert!(matches!(err, HlsError::InvalidSource(_)), "{err}");
         let err = fetch_text(&client, &url("/moved.ts")).await.unwrap_err();
         assert!(matches!(err, HlsError::InvalidSource(_)), "{err}");
+    }
+
+    /// Mock server whose `/p` answers `status` for the first `fail_first`
+    /// requests and a tiny playlist after that.
+    async fn flaky_server(status: u16, fail_first: usize) -> (wiremock::MockServer, Url) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
+
+        struct Flaky(AtomicUsize, usize, u16);
+        impl Respond for Flaky {
+            fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+                if self.0.fetch_add(1, Ordering::SeqCst) < self.1 {
+                    ResponseTemplate::new(self.2)
+                } else {
+                    ResponseTemplate::new(200).set_body_bytes(b"#EXTM3U\n".to_vec())
+                }
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(path("/p"))
+            .respond_with(Flaky(AtomicUsize::new(0), fail_first, status))
+            .mount(&server)
+            .await;
+        let url = Url::parse(&format!("{}/p?Signature=SECRET", server.uri())).unwrap();
+        (server, url)
+    }
+
+    #[tokio::test]
+    async fn playlist_fetch_retries_a_server_error() {
+        let (server, url) = flaky_server(503, 1).await;
+        let text = fetch_text(&Client::new(), &url).await.unwrap();
+        assert_eq!(text, "#EXTM3U\n");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refused_segment_is_not_retried() {
+        let (server, url) = flaky_server(403, usize::MAX).await;
+        let started = std::time::Instant::now();
+        let err = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HlsError::Rejected { status: 403, .. }),
+            "{err}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn a_failing_segment_is_tried_three_times() {
+        let (server, url) = flaky_server(500, usize::MAX).await;
+        let err = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlsError::Upstream(_)), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn rejected_does_not_show_the_signature() {
+        let (_server, url) = flaky_server(403, usize::MAX).await;
+        let err = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("/p"), "{text}");
+    }
+
+    /// Mock server whose `/seg.ts` answers `first` to the first request and
+    /// `rest` to every later one.
+    async fn segment_server(first: Vec<u8>, rest: Vec<u8>) -> (wiremock::MockServer, Url) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
+
+        struct Bodies(AtomicUsize, Vec<u8>, Vec<u8>);
+        impl Respond for Bodies {
+            fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+                let body = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    &self.1
+                } else {
+                    &self.2
+                };
+                ResponseTemplate::new(200).set_body_bytes(body.clone())
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(path("/seg.ts"))
+            .respond_with(Bodies(AtomicUsize::new(0), first, rest))
+            .mount(&server)
+            .await;
+        let url = Url::parse(&format!("{}/seg.ts", server.uri())).unwrap();
+        (server, url)
+    }
+
+    fn valid_segment() -> Vec<u8> {
+        [pat(), pmt(STREAM_TYPE_ADTS_AAC), pes_start(&[1, 2, 3])].concat()
+    }
+
+    #[tokio::test]
+    async fn a_truncated_segment_is_fetched_again() {
+        let whole = valid_segment();
+        let cut = whole[..whole.len() - 50].to_vec();
+        let (server, url) = segment_server(cut, whole.clone()).await;
+        let got = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(got.as_ref(), whole);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_segment_that_stays_truncated_fails() {
+        let whole = valid_segment();
+        let cut = whole[..whole.len() - 50].to_vec();
+        let (server, url) = segment_server(cut.clone(), cut).await;
+        let err = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, HlsError::Upstream(msg) if msg.contains("truncated segment")),
+            "{err}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_empty_segment_fails() {
+        let (_server, url) = segment_server(Vec::new(), Vec::new()).await;
+        let err = fetch_segment(&Client::new(), &url, FETCH_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HlsError::Upstream(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_segment_without_audio_fails_the_stream() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let no_audio = [pat(), pmt(STREAM_TYPE_ADTS_AAC)].concat();
+        let mut segments = Vec::new();
+        for (name, body) in [("a", valid_segment()), ("b", no_audio)] {
+            let seg_path = format!("/{name}.ts");
+            Mock::given(path(seg_path.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .mount(&server)
+                .await;
+            segments.push(Url::parse(&format!("{}{seg_path}", server.uri())).unwrap());
+        }
+        let stream =
+            aac_stream_with_timeout(Client::new(), segments, SEGMENT_PREFETCH, FETCH_TIMEOUT);
+        let mut stream = std::pin::pin!(stream);
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), [1, 2, 3]);
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(err, HlsError::Demux(_)), "{err}");
     }
 
     #[tokio::test]
@@ -1250,6 +1503,60 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = remux_m4a(garbage(), &dir.path().join("episode.m4a")).await;
         assert!(matches!(err, Err(HlsError::Transcode(_))), "m4a: {err:?}");
+    }
+
+    #[test]
+    fn signature_expiry_reads_the_expires_parameter() {
+        let url = |q: &str| Url::parse(&format!("https://cdn.podimo.com/a/a.m3u8{q}")).unwrap();
+        assert_eq!(
+            signature_expiry(&url("?Expires=1700000000&KeyName=k")),
+            Some(1700000000)
+        );
+        assert_eq!(signature_expiry(&url("?a=b&expires=5")), Some(5));
+        assert_eq!(signature_expiry(&url("?Expires=soon")), None);
+        assert_eq!(signature_expiry(&url("")), None);
+        let u = url("?Expires=1000&Signature=secret");
+        assert_eq!(
+            signature_status(&u, 1100).as_deref(),
+            Some("signature expired 100 s ago")
+        );
+        assert_eq!(
+            signature_status(&u, 900).as_deref(),
+            Some("signature valid for another 100 s")
+        );
+        assert_eq!(signature_status(&url(""), 900), None);
+    }
+
+    #[test]
+    fn source_index_returns_the_newest_url_for_the_same_playlist() {
+        let index = SourceIndex::new();
+        let old = Url::parse("https://cdn.podimo.com/ep/a.m3u8?Expires=1&Signature=old").unwrap();
+        assert_eq!(index.newest(&old), None);
+        index.remember("https://cdn.podimo.com/ep/a.m3u8?Expires=1&Signature=old");
+        index.remember("https://cdn.podimo.com/ep/a.m3u8?Expires=2&Signature=new");
+        assert_eq!(
+            index.newest(&old).unwrap().as_str(),
+            "https://cdn.podimo.com/ep/a.m3u8?Expires=2&Signature=new"
+        );
+        let other_path = Url::parse("https://cdn.podimo.com/ep/b.m3u8?Expires=1").unwrap();
+        assert_eq!(index.newest(&other_path), None);
+        let other_host = Url::parse("https://other.podimo.com/ep/a.m3u8?Expires=1").unwrap();
+        assert_eq!(index.newest(&other_host), None);
+    }
+
+    #[test]
+    fn source_index_never_stores_foreign_urls() {
+        let index = SourceIndex::new();
+        for bad in [
+            "https://evil.example/ep/a.m3u8?s=1",
+            "http://cdn.podimo.com/ep/a.m3u8?s=1",
+            "https://cdn.podimo.com/ep/a.mp3?s=1",
+            "nonsense",
+        ] {
+            index.remember(bad);
+        }
+        index.0.run_pending_tasks();
+        assert_eq!(index.0.iter().count(), 0);
     }
 
     #[test]

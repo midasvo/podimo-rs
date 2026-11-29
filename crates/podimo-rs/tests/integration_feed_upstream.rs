@@ -4,7 +4,7 @@
 //! pre-populated so no episode-media HEAD probe goes out.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -609,6 +609,80 @@ async fn a_listing_that_reached_the_end_serves_any_limit() {
 }
 
 #[tokio::test]
+async fn a_repeating_page_stops_the_paging() {
+    // An upstream that ignores `offset`: every page is the same full one.
+    let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            if let Some(resp) = login_response(&body) {
+                return resp;
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            let episodes: Vec<Value> = (0..100)
+                .map(|i| {
+                    json!({
+                        "id": format!("ep{i}"),
+                        "title": format!("Episode {i}"),
+                        "publishDatetime": "2024-01-01T12:00:00Z",
+                        "audio": null,
+                        "streamMedia": {
+                            "url": format!("https://media-cdn-episodes.podimo.com/ep{i}/ep{i}.m3u8"),
+                            "duration": 1
+                        }
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "podcast": { "title": "Test Show" }, "episodes": episodes }
+            }))
+        })
+        .mount(&server)
+        .await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(feed_items(addr, "").await, 100);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Cached as a complete listing: the next request doesn't page again.
+    assert_eq!(feed_items(addr, "").await, 100);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn paging_stops_at_the_page_cap() {
+    // Every page is full and different: the show never runs out.
+    let server = MockServer::start().await;
+    let calls = install_show_mock(&server, usize::MAX).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    let resp = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}/feed/{PODCAST_ID}.xml"))
+        .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "pw"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        podimo_rs::podimo::client::MAX_EPISODE_PAGES
+    );
+    handle.abort();
+}
+
+#[tokio::test]
 async fn upstream_5xx_during_auth_returns_503() {
     // When the upstream returns 5xx (e.g. Cloudflare block), the handler must
     // map that to 503 so clients distinguish it from a bad-credentials 401.
@@ -672,11 +746,13 @@ async fn wrong_password_returns_401() {
     handle.abort();
 }
 
-#[tokio::test]
-async fn a_cached_token_upstream_rejects_is_dropped() {
-    // Only `fresh-token` works upstream; the cache starts out holding one
-    // Podimo no longer accepts.
-    let server = MockServer::start().await;
+/// A mock where the login hands out `fresh-token` and the episodes query
+/// only works with that token; for any other token it answers `rejection()`.
+/// Returns the number of `AuthorizationAuthorize` calls so far.
+async fn install_token_checking_mock(
+    server: &MockServer,
+    rejection: fn() -> ResponseTemplate,
+) -> Arc<AtomicUsize> {
     let logins = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&logins);
     Mock::given(method("POST"))
@@ -700,23 +776,26 @@ async fn a_cached_token_upstream_rejects_is_dropped() {
             if token == Some("fresh-token") {
                 ResponseTemplate::new(200).set_body_json(fake_episodes_payload())
             } else {
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "errors": [{ "message": "Unauthorized" }]
-                }))
+                rejection()
             }
         })
-        .mount(&server)
+        .mount(server)
         .await;
+    logins
+}
 
-    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
-        .await
-        .unwrap();
-    // What `util::token_key` computes for a@b.com / pw.
-    let key = hex::encode(Sha256::digest(b"a@b.com~pw"));
+/// What `util::token_key` computes for a@b.com / pw.
+fn test_token_key() -> String {
+    hex::encode(Sha256::digest(b"a@b.com~pw"))
+}
+
+/// Puts `token` in the token cache for a@b.com / pw, and a size for `ep1`
+/// in the head cache so the feed renders without probing example.com.
+async fn seed_token_and_head(state: &AppState, token: &str) {
     state
         .caches
         .tokens
-        .insert(key.clone(), "stale-token".into())
+        .insert(test_token_key(), token.into())
         .await;
     state
         .caches
@@ -729,21 +808,360 @@ async fn a_cached_token_upstream_rejects_is_dropped() {
             },
         )
         .await;
-    let (addr, handle) = boot_with_state(state.clone()).await;
-    let feed = || {
-        http_client()
-            .get(format!("http://{addr}/feed/{PODCAST_ID}.xml"))
-            .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "pw"))
-            .send()
-    };
+}
 
-    assert_eq!(feed().await.unwrap().status(), 500, "the stale token fails");
-    assert_eq!(state.caches.tokens.get(&key).await, None, "and is dropped");
+async fn get_feed(addr: SocketAddr) -> reqwest::Response {
+    http_client()
+        .get(format!("http://{addr}/feed/{PODCAST_ID}.xml"))
+        .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "pw"))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_cached_token_upstream_rejects_is_replaced_in_the_same_request() {
+    // Only `fresh-token` works upstream; the cache starts out holding one
+    // Podimo no longer accepts.
+    let server = MockServer::start().await;
+    let logins = install_token_checking_mock(&server, || {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "errors": [{ "message": "Unauthorized" }]
+        }))
+    })
+    .await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    seed_token_and_head(&state, "stale-token").await;
+    let (addr, handle) = boot_with_state(state.clone()).await;
+
+    assert_eq!(get_feed(addr).await.status(), 200, "logs in again at once");
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
     assert_eq!(
-        feed().await.unwrap().status(),
-        200,
-        "so the next one logs in"
+        state.caches.tokens.get(&test_token_key()).await.as_deref(),
+        Some("fresh-token")
     );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn http_401_counts_as_a_rejected_token() {
+    let server = MockServer::start().await;
+    let logins = install_token_checking_mock(&server, || ResponseTemplate::new(401)).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    seed_token_and_head(&state, "stale-token").await;
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 200);
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn an_upstream_outage_keeps_the_cached_token() {
+    let server = MockServer::start().await;
+    let logins = install_token_checking_mock(&server, || ResponseTemplate::new(503)).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    // The mock rejects every token but `fresh-token`, so a 503 is all this
+    // cached one gets: an outage, which says nothing about the token.
+    seed_token_and_head(&state, "good-token").await;
+    let (addr, handle) = boot_with_state(state.clone()).await;
+
+    assert!(get_feed(addr).await.status().is_server_error());
+    assert_eq!(
+        state.caches.tokens.get(&test_token_key()).await.as_deref(),
+        Some("good-token")
+    );
+    assert_eq!(logins.load(Ordering::SeqCst), 0);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn an_expired_listing_is_served_when_podimo_is_down() {
+    let server = MockServer::start().await;
+    let down = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&down);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            if let Some(resp) = login_response(&body) {
+                return resp;
+            }
+            if flag.load(Ordering::SeqCst) {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_json(fake_episodes_payload())
+            }
+        })
+        .mount(&server)
+        .await;
+    let mut config = make_config(format!("{}/graphql", server.uri()));
+    config.podcast_cache_time = 1;
+    let state = AppState::new(config).await.unwrap();
+    seed_token_and_head(&state, "token-a@b.com").await;
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 200);
+    down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let resp = get_feed(addr).await;
+    assert_eq!(resp.status(), 200);
+    assert!(resp.text().await.unwrap().contains("Episode 1"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn an_outage_without_a_cached_listing_returns_503() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            login_response(&body).unwrap_or_else(|| ResponseTemplate::new(503))
+        })
+        .mount(&server)
+        .await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 503);
+    // `/audiobook` has no stale fallback, but maps an outage the same way.
+    let resp = http_client()
+        .get(format!("http://{addr}/audiobook/{PODCAST_ID}.xml"))
+        .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "pw"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    handle.abort();
+}
+
+/// A show of 30 HLS episodes, like `install_show_mock`, that counts logins
+/// and episode queries separately. The login calls are answered after
+/// `login_delay`, the episode queries after `episodes_delay`.
+async fn install_slow_show_mock(
+    server: &MockServer,
+    login_delay: Duration,
+    episodes_delay: Duration,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let logins = Arc::new(AtomicUsize::new(0));
+    let episodes = Arc::new(AtomicUsize::new(0));
+    let (login_counter, episode_counter) = (Arc::clone(&logins), Arc::clone(&episodes));
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            if let Some(resp) = login_response(&body) {
+                if body["query"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("AuthorizationAuthorize")
+                {
+                    login_counter.fetch_add(1, Ordering::SeqCst);
+                }
+                return resp.set_delay(login_delay);
+            }
+            episode_counter.fetch_add(1, Ordering::SeqCst);
+            let episodes: Vec<Value> = (0..30)
+                .map(|i| {
+                    json!({
+                        "id": format!("ep{i}"),
+                        "title": format!("Episode {i}"),
+                        "publishDatetime": "2024-01-01T12:00:00Z",
+                        "audio": null,
+                        "streamMedia": {
+                            "url": format!("https://media-cdn-episodes.podimo.com/ep{i}/ep{i}.m3u8"),
+                            "duration": 1
+                        }
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({
+                    "data": { "podcast": { "title": "Test Show" }, "episodes": episodes }
+                }))
+                .set_delay(episodes_delay)
+        })
+        .mount(server)
+        .await;
+    (logins, episodes)
+}
+
+#[tokio::test]
+async fn concurrent_feed_requests_log_in_and_fetch_once() {
+    let server = MockServer::start().await;
+    let delay = Duration::from_millis(200);
+    let (logins, episodes) = install_slow_show_mock(&server, delay, delay).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    let responses = futures::future::join_all((0..5).map(|_| get_feed(addr))).await;
+    for resp in responses {
+        assert_eq!(resp.status(), 200);
+    }
+    assert_eq!(logins.load(Ordering::SeqCst), 1, "logins");
+    assert_eq!(episodes.load(Ordering::SeqCst), 1, "episode queries");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_listing_fetch_survives_the_client_leaving() {
+    let server = MockServer::start().await;
+    let (_, episodes) =
+        install_slow_show_mock(&server, Duration::ZERO, Duration::from_secs(1)).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    let impatient = reqwest::Client::builder()
+        .timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let gave_up = impatient
+        .get(format!("http://{addr}/feed/{PODCAST_ID}.xml"))
+        .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "pw"))
+        .send()
+        .await;
+    assert!(gave_up.is_err(), "the first client times out");
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(get_feed(addr).await.status(), 200);
+    assert_eq!(episodes.load(Ordering::SeqCst), 1, "episode queries");
+    handle.abort();
+}
+
+/// Logs in like `login_response`; the first episodes query is answered with
+/// `first`, later ones with `fake_episodes_payload()`. Returns the number of
+/// episode queries so far.
+async fn install_failing_once_mock(
+    server: &MockServer,
+    first: fn() -> ResponseTemplate,
+) -> Arc<AtomicUsize> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            if let Some(resp) = login_response(&body) {
+                return resp;
+            }
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                first()
+            } else {
+                ResponseTemplate::new(200).set_body_json(fake_episodes_payload())
+            }
+        })
+        .mount(server)
+        .await;
+    calls
+}
+
+#[tokio::test]
+async fn a_transient_graphql_failure_is_retried() {
+    let server = MockServer::start().await;
+    let calls = install_failing_once_mock(&server, || ResponseTemplate::new(502)).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    seed_token_and_head(&state, "token-a@b.com").await;
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_429_is_retried() {
+    let server = MockServer::start().await;
+    let calls = install_failing_once_mock(&server, || ResponseTemplate::new(429)).await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    seed_token_and_head(&state, "token-a@b.com").await;
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn graphql_errors_are_not_retried() {
+    let server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            if let Some(resp) = login_response(&body) {
+                return resp;
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "errors": [{ "message": "upstream down" }]
+            }))
+        })
+        .mount(&server)
+        .await;
+    // No cached token: the request logs in itself, so the error isn't taken
+    // for a rejected token and retried after a second login either.
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    assert_eq!(get_feed(addr).await.status(), 500);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_wrong_password_is_tried_once() {
+    let server = MockServer::start().await;
+    let logins = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&logins);
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let query = body["query"].as_str().unwrap_or("");
+            if query.contains("AuthorizationAuthorize") {
+                counter.fetch_add(1, Ordering::SeqCst);
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "errors": [{ "message": "Invalid credentials" }],
+                    "data": null
+                }));
+            }
+            login_response(&body).unwrap_or_else(|| ResponseTemplate::new(500))
+        })
+        .mount(&server)
+        .await;
+    let state = AppState::new(make_config(format!("{}/graphql", server.uri())))
+        .await
+        .unwrap();
+    let (addr, handle) = boot_with_state(state).await;
+
+    let resp = http_client()
+        .get(format!("http://{addr}/feed/{PODCAST_ID}.xml"))
+        .header("Authorization", basic_auth("a@b.com,nl,nl-NL", "wrong"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
     assert_eq!(logins.load(Ordering::SeqCst), 1);
     handle.abort();
 }

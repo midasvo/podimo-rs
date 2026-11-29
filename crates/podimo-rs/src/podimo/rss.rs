@@ -1,6 +1,7 @@
 //! RSS 2.0 rendering with iTunes extensions.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use chrono::Datelike;
 use futures::future::join_all;
@@ -11,13 +12,16 @@ use rss::extension::itunes::{
 use rss::{ChannelBuilder, EnclosureBuilder, ItemBuilder};
 use serde_json::Value;
 
-use crate::cache::{HeadInfo, TtlCache};
-use crate::podimo::head::url_head_info;
-use crate::podimo::hls::{is_hls_url, stream_enclosure_url, StreamFormat};
+use crate::cache::{HeadInfo, Hit, TtlCache};
+use crate::podimo::head::{unknown_head_info, url_head_info};
+use crate::podimo::hls::{is_hls_url, stream_enclosure_url, SourceIndex, StreamFormat};
 use crate::util::jpg_fragment;
 
 const ITUNES_NS: &str = "http://www.itunes.com/dtds/podcast-1.0.dtd";
 const CONCURRENT_HEAD_PROBES: usize = 10;
+/// All HEAD probes of one feed together get this long; after that the
+/// remaining sizes are reported as unknown.
+const HEAD_PROBE_BUDGET: Duration = Duration::from_secs(20);
 
 /// Where enclosures of HLS episodes point: our `/stream` route on
 /// `base_url` (normally the address the feed was requested on), in `format`.
@@ -25,6 +29,8 @@ const CONCURRENT_HEAD_PROBES: usize = 10;
 pub struct StreamLinks<'a> {
     pub base_url: &'a str,
     pub format: StreamFormat,
+    /// Told about every signed playlist URL a feed links to.
+    pub sources: &'a SourceIndex,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37,6 +43,35 @@ pub async fn podcasts_to_rss(
     stream_links: StreamLinks<'_>,
     scraper: &Client,
     head_cache: &TtlCache<HeadInfo>,
+) -> anyhow::Result<String> {
+    podcasts_to_rss_with_budget(
+        payload,
+        podcast_id,
+        locale,
+        public_feeds,
+        limit,
+        stream_links,
+        scraper,
+        head_cache,
+        HEAD_PROBE_BUDGET,
+    )
+    .await
+}
+
+/// `podcasts_to_rss` with its own limit on the total time spent on HEAD
+/// probes; public for the tests.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn podcasts_to_rss_with_budget(
+    payload: &Value,
+    podcast_id: &str,
+    locale: &str,
+    public_feeds: bool,
+    limit: Option<usize>,
+    stream_links: StreamLinks<'_>,
+    scraper: &Client,
+    head_cache: &TtlCache<HeadInfo>,
+    head_probe_budget: Duration,
 ) -> anyhow::Result<String> {
     let podcast = payload.get("podcast");
     let all_episodes: &[Value] = payload
@@ -80,21 +115,34 @@ pub async fn podcasts_to_rss(
     let link = format!("https://podimo.com/shows/{podcast_id}");
 
     // Up to CONCURRENT_HEAD_PROBES probes in flight per batch; ordering preserved.
+    let deadline = tokio::time::Instant::now() + head_probe_budget;
+    let mut unknown_sizes = 0usize;
     let mut items: Vec<rss::Item> = Vec::with_capacity(episodes.len());
     for chunk in episodes.chunks(CONCURRENT_HEAD_PROBES) {
         let batch = join_all(
             chunk
                 .iter()
-                .map(|ep| build_item(scraper, head_cache, ep, locale, stream_links)),
+                .map(|ep| build_item(scraper, head_cache, ep, locale, stream_links, deadline)),
         )
         .await;
         for res in batch {
             match res {
-                Ok(Some(it)) => items.push(it),
+                Ok(Some((it, size_known))) => {
+                    unknown_sizes += usize::from(!size_known);
+                    items.push(it);
+                }
                 Ok(None) => {}
                 Err(err) => tracing::warn!(target: "podimo", "feed entry skipped: {err}"),
             }
         }
+    }
+
+    if unknown_sizes > 0 {
+        tracing::warn!(
+            target: "podimo",
+            "{unknown_sizes} of {} episode sizes for {podcast_id} are unknown (HEAD probes failed or ran out of time)",
+            items.len()
+        );
     }
 
     let itunes_owner = ITunesOwnerBuilder::default()
@@ -182,10 +230,7 @@ pub async fn audiobook_to_rss(
     let year = book
         .and_then(|b| b.get("yearOfBookPublication"))
         .and_then(|v| v.as_i64());
-    let duration = book
-        .and_then(|b| b.get("duration"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let duration = crate::util::duration_seconds(book.and_then(|b| b.get("duration")));
 
     let link = format!("https://open.podimo.com/audiobook/{audiobook_id}");
 
@@ -193,12 +238,9 @@ pub async fn audiobook_to_rss(
     // and mime. Same `url_head_info` path as podcasts — the head cache key
     // namespace uses the audiobook id so we don't collide with episode HEADs.
     let head_key = format!("audiobook__{audiobook_id}");
-    let head =
-        crate::podimo::head::url_head_info(scraper, head_cache, &head_key, audio_url, locale)
-            .await
-            .map_err(|err| {
-                anyhow::anyhow!("HEAD probe failed for audiobook {audiobook_id}: {err}")
-            })?;
+    let deadline = tokio::time::Instant::now() + HEAD_PROBE_BUDGET;
+    let (head, _) =
+        head_info_or_unknown(scraper, head_cache, &head_key, audio_url, locale, deadline).await;
 
     let enclosure = EnclosureBuilder::default()
         .url(audio_url.to_string())
@@ -338,13 +380,45 @@ fn rfc822(dt: chrono::DateTime<chrono::Utc>) -> Option<String> {
         .then(|| dt.format("%a, %d %b %Y %H:%M:%S +0000").to_string())
 }
 
+/// The size and type of `url`, or the best guess when the probe fails or
+/// `deadline` passes: the cached value however old, else unknown. The flag is
+/// false when the size is a guess.
+async fn head_info_or_unknown(
+    scraper: &Client,
+    head_cache: &TtlCache<HeadInfo>,
+    key: &str,
+    url: &str,
+    locale: &str,
+    deadline: tokio::time::Instant,
+) -> (HeadInfo, bool) {
+    let probe = url_head_info(scraper, head_cache, key, url, locale);
+    let failure = match tokio::time::timeout_at(deadline, probe).await {
+        Ok(Ok(info)) => return (info, true),
+        Ok(Err(err)) => err.to_string(),
+        Err(_) => "out of time".to_string(),
+    };
+    match head_cache.get_stale(key).await {
+        Some(Hit::Fresh(info) | Hit::Expired(info)) => {
+            tracing::debug!(target: "podimo", "HEAD probe for {key} failed ({failure}); using its cached size");
+            (info, true)
+        }
+        None => {
+            tracing::debug!(target: "podimo", "HEAD probe for {key} failed ({failure}); size unknown");
+            (unknown_head_info(url), false)
+        }
+    }
+}
+
+/// The item and whether its size is known; `None` for an episode without an
+/// audio URL.
 async fn build_item(
     scraper: &Client,
     head_cache: &TtlCache<HeadInfo>,
     episode: &Value,
     locale: &str,
     stream_links: StreamLinks<'_>,
-) -> anyhow::Result<Option<rss::Item>> {
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<Option<(rss::Item, bool)>> {
     let id = episode.get("id").and_then(|v| v.as_str()).unwrap_or("?");
     let title = episode
         .get("title")
@@ -374,10 +448,12 @@ async fn build_item(
         return Ok(None);
     };
 
+    let mut size_known = true;
     let enclosure = if is_hls_url(&audio_url) {
         // HLS playlists are useless to podcatchers; point at our own
         // MP3/M4A stream instead. Its size isn't known up front, and 0 is the
         // conventional "unknown" enclosure length.
+        stream_links.sources.remember(&audio_url);
         EnclosureBuilder::default()
             .url(stream_enclosure_url(
                 stream_links.base_url,
@@ -389,11 +465,11 @@ async fn build_item(
             .mime_type(stream_links.format.content_type().to_string())
             .build()
     } else {
-        // url_head_info already bounds total time via RETRIES * TIMEOUT_PER_TRY +
-        // backoff; no outer timeout needed.
-        let head = url_head_info(scraper, head_cache, id, &audio_url, locale)
-            .await
-            .map_err(|err| anyhow::anyhow!("HEAD probe failed for episode {id}: {err}"))?;
+        // One probe is bounded by RETRIES * TIMEOUT_PER_TRY plus backoff, but
+        // the feed as a whole only by `deadline`.
+        let (head, known) =
+            head_info_or_unknown(scraper, head_cache, id, &audio_url, locale, deadline).await;
+        size_known = known;
         EnclosureBuilder::default()
             .url(audio_url.clone())
             .length(head.content_length)
@@ -428,7 +504,7 @@ async fn build_item(
         .itunes_ext(Some(itunes_item.build()))
         .build();
 
-    Ok(Some(item))
+    Ok(Some((item, size_known)))
 }
 
 /// Returns `(Option<url>, duration_seconds)` from an episode object. The URL
@@ -440,10 +516,7 @@ fn extract_audio_url(episode: &Value) -> (Option<String>, i64) {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
-    let duration = audio
-        .and_then(|a| a.get("duration"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let duration = crate::util::duration_seconds(audio.and_then(|a| a.get("duration")));
 
     if let Some(url) = url {
         return (Some(url), duration);
@@ -456,7 +529,7 @@ fn extract_audio_url(episode: &Value) -> (Option<String>, i64) {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        let duration = stream.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+        let duration = crate::util::duration_seconds(stream.get("duration"));
         return (url, duration);
     }
     (None, 0)
@@ -521,6 +594,16 @@ mod tests {
         let ep = json!({
             "audio": null,
             "streamMedia": {"url": hls, "duration": 60},
+        });
+        assert_eq!(extract_audio_url(&ep), (Some(hls.into()), 60));
+    }
+
+    #[test]
+    fn extract_audio_url_rounds_a_decimal_duration() {
+        let hls = "https://media-cdn-episodes.podimo.com/ep/ep.m3u8?sig=x";
+        let ep = json!({
+            "audio": null,
+            "streamMedia": {"url": hls, "duration": 60.4},
         });
         assert_eq!(extract_audio_url(&ep), (Some(hls.into()), 60));
     }

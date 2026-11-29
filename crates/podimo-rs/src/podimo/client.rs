@@ -8,9 +8,21 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::cache::TtlCache;
+use crate::cache::{Hit, TtlCache};
 use crate::config::Config;
 use crate::util::{generate_headers, is_correct_email, random_flyer_id, token_key};
+
+/// Episodes per `podcastEpisodes` page.
+const PAGE_MAX: usize = 100;
+
+/// Pages fetched for one listing at most: 20,000 episodes. Far more than
+/// any real show; a guard against an upstream that never returns a short page.
+pub const MAX_EPISODE_PAGES: usize = 200;
+
+/// Attempts per GraphQL call, the first one included.
+const GRAPHQL_ATTEMPTS: u32 = 3;
+/// Wait before the second attempt; doubled before the third.
+const GRAPHQL_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -25,11 +37,26 @@ pub enum ClientError {
     /// GraphQL returned errors. Inspect the message for "not found" routing.
     #[error("graphql error: {0}")]
     GraphQl(String),
+
+    /// Podimo answered HTTP 401: the token is not accepted.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
 }
 
 impl ClientError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, ClientError::GraphQl(msg) if msg.to_lowercase().contains("not found"))
+    }
+
+    /// True when the error can mean "this login token is no longer valid":
+    /// HTTP 401, or a GraphQL error other than not-found. Network errors,
+    /// timeouts and 5xx say nothing about the token.
+    pub fn is_token_rejection(&self) -> bool {
+        match self {
+            ClientError::Unauthorized(_) => true,
+            ClientError::GraphQl(_) => !self.is_not_found(),
+            _ => false,
+        }
     }
 }
 
@@ -117,7 +144,9 @@ impl PodimoClient {
             .await
             .map_err(|err| match err {
                 // Podimo answers a wrong email or password with a GraphQL error here.
-                ClientError::GraphQl(msg) => ClientError::InvalidCredentials(msg),
+                ClientError::GraphQl(msg) | ClientError::Unauthorized(msg) => {
+                    ClientError::InvalidCredentials(msg)
+                }
                 other => other,
             })?;
         let token = get_str(&result, &["tokenWithCredentials", "token"])
@@ -204,13 +233,12 @@ impl PodimoClient {
         limit: Option<usize>,
         podcast_cache: &TtlCache<Arc<Value>>,
     ) -> Result<Arc<Value>, ClientError> {
-        const PAGE_MAX: usize = 100;
-        let all_key = format!("{}__{podcast_id}__all", self.key);
+        let all_key = self.all_key(podcast_id);
         if let Some(cached) = podcast_cache.get(&all_key).await {
             return Ok(cached);
         }
         let pages_wanted = limit.map(|n| n.div_ceil(PAGE_MAX));
-        let pages_key = pages_wanted.map(|p| format!("{}__{podcast_id}__p{p}", self.key));
+        let pages_key = pages_wanted.map(|p| self.pages_key(podcast_id, p));
         if let Some(key) = &pages_key {
             if let Some(cached) = podcast_cache.get(key).await {
                 return Ok(cached);
@@ -270,6 +298,9 @@ impl PodimoClient {
         let mut offset = 0;
         let mut pages = 0;
         let mut full: Option<Value> = None;
+        // `id` of the previous page's first episode, to notice an upstream
+        // that ignores `offset` and serves the same page again.
+        let mut previous_first_id: Option<String> = None;
 
         // True when the show ran out, false when `pages_wanted` stopped it.
         let exhausted = loop {
@@ -284,6 +315,20 @@ impl PodimoClient {
                 .get("episodes")
                 .and_then(|e| e.as_array())
                 .map_or(0, Vec::len);
+            let first_id = result
+                .pointer("/episodes/0/id")
+                .and_then(|id| id.as_str())
+                .map(str::to_owned);
+            if first_id.is_some() && first_id == previous_first_id {
+                // Treated as complete, so it's cached under `all` and the
+                // next request doesn't repeat this.
+                tracing::warn!(
+                    target: "podimo",
+                    "podcast {podcast_id}: page at offset {offset} repeats the previous one; stopping"
+                );
+                break true;
+            }
+            previous_first_id = first_id;
 
             match full.as_mut() {
                 None => {
@@ -306,6 +351,14 @@ impl PodimoClient {
             if pages_wanted.is_some_and(|wanted| pages >= wanted) {
                 break false;
             }
+            if pages == MAX_EPISODE_PAGES {
+                // Treated as complete too, for the same reason.
+                tracing::warn!(
+                    target: "podimo",
+                    "podcast {podcast_id}: stopped after {MAX_EPISODE_PAGES} pages"
+                );
+                break true;
+            }
             offset += page_episodes_len;
         };
 
@@ -317,6 +370,34 @@ impl PodimoClient {
         };
         podcast_cache.insert(cache_key, Arc::clone(&arc)).await;
         Ok(arc)
+    }
+
+    /// The cached listing for `podcast_id`, even when it has expired. For when
+    /// fetching a new one failed.
+    pub async fn get_podcasts_stale(
+        &self,
+        podcast_id: &str,
+        limit: Option<usize>,
+        podcast_cache: &TtlCache<Arc<Value>>,
+    ) -> Option<Arc<Value>> {
+        let mut hit = podcast_cache.get_stale(&self.all_key(podcast_id)).await;
+        if let (None, Some(n)) = (&hit, limit) {
+            let key = self.pages_key(podcast_id, n.div_ceil(PAGE_MAX));
+            hit = podcast_cache.get_stale(&key).await;
+        }
+        hit.map(|hit| match hit {
+            Hit::Fresh(v) | Hit::Expired(v) => v,
+        })
+    }
+
+    /// Cache key of a listing that reached the end of the show.
+    fn all_key(&self, podcast_id: &str) -> String {
+        format!("{}__{podcast_id}__all", self.key)
+    }
+
+    /// Cache key of a listing of the first `pages` pages.
+    fn pages_key(&self, podcast_id: &str, pages: usize) -> String {
+        format!("{}__{podcast_id}__p{pages}", self.key)
     }
 
     /// Fetch the metadata for a single audiobook via `audiobookById`. Cached as
@@ -415,6 +496,17 @@ impl PodimoClient {
         audio_cache.insert(cache_key, url.clone()).await;
         Ok(url)
     }
+
+    /// Forget the cached audio URL, so the next `get_audiobook_audio_url` asks Podimo for a new one.
+    pub async fn forget_audiobook_audio_url(
+        &self,
+        audiobook_id: &str,
+        audio_cache: &TtlCache<String>,
+    ) {
+        audio_cache
+            .remove(&format!("{}__{audiobook_id}", self.key))
+            .await;
+    }
 }
 
 fn get_str<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -443,17 +535,48 @@ async fn post_graphql(
     let body = Body { query, variables };
 
     let url = graphql_request_url(config);
-    let response = build_request(scraper, &url, headers, &body).await?;
-
-    if !response.status().is_success() {
-        // Don't leak proxy API keys in the URL — log the configured destination
-        // host, never the formatted SCRAPER_API/ZENROWS_API URL that includes the key.
-        return Err(ClientError::Upstream(format!(
-            "Podimo returned status {} (target host: {})",
-            response.status(),
-            host_only(&url),
-        )));
-    }
+    // Timeouts, connection errors, 5xx and 429 are retried; any other answer
+    // won't change on a second try, and a wrong password must stay one login.
+    let mut attempt = 1;
+    let response = loop {
+        // Don't leak proxy API keys in the URL — errors and logs name the
+        // configured destination host, never the formatted SCRAPER_API /
+        // ZENROWS_API URL that includes the key.
+        let reason = match build_request(scraper, &url, headers, &body).await {
+            Ok(response) => {
+                let status = response.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    return Err(ClientError::Unauthorized(format!(
+                        "Podimo returned status 401 (target host: {})",
+                        host_only(&url),
+                    )));
+                }
+                if status.is_success() {
+                    break response;
+                }
+                let reason = format!(
+                    "Podimo returned status {status} (target host: {})",
+                    host_only(&url),
+                );
+                if !(status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS) {
+                    return Err(ClientError::Upstream(reason));
+                }
+                reason
+            }
+            // From `describe_reqwest_error`: no URL in it.
+            Err(ClientError::Upstream(reason)) => reason,
+            Err(err) => return Err(err),
+        };
+        if attempt >= GRAPHQL_ATTEMPTS {
+            return Err(ClientError::Upstream(reason));
+        }
+        tracing::warn!(
+            target: "podimo",
+            "GraphQL call failed (attempt {attempt}/{GRAPHQL_ATTEMPTS}), retrying: {reason}"
+        );
+        tokio::time::sleep(GRAPHQL_RETRY_DELAY * 2u32.pow(attempt - 1)).await;
+        attempt += 1;
+    };
 
     let body: Value = response.json().await.map_err(|e| {
         ClientError::Upstream(format!("invalid JSON: {}", describe_reqwest_error(e)))

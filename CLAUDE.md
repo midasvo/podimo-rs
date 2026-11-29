@@ -85,9 +85,11 @@ crates/podimo-rs/tests/       integration tests; Podimo is mocked with wiremock
    against the episode id and playlist URL.
 2. `PodimoClient::login` does three GraphQL calls; the token is cached under
    `sha256(user~pass)`. A GraphQL error on the login query itself is a wrong
-   email or password: 401. When a query with a cached token fails with
-   anything but not-found, the token is dropped so the next request logs in
-   again. `get_podcasts` pages episodes 100 at a time and `?limit` stops after
+   email or password: 401. When a query with a cached token fails with HTTP
+   401 or a GraphQL error other than not-found, the token is dropped and the
+   request logs in again and retries once (`Authorized::relogin_after`; library
+   downloads do the same). A timeout, connection error or 5xx keeps the token.
+   `get_podcasts` pages episodes 100 at a time and `?limit` stops after
    the pages it needs. The listing is cached per account (that hash) and
    show: `p<n>` for the first `n` pages, shared by every limit in that
    hundred, or `all` once the show ran out, which serves any limit. The
@@ -109,12 +111,20 @@ of ~10 s MPEG-TS segments with AAC-LC. There is no progressive file upstream.
   `PODIMO_HOSTNAME`), falling back to `PODIMO_PROTOCOL://PODIMO_HOSTNAME`.
   In-cluster clients thus get `http://podimo/…` and proxied ones the public
   host. `STREAM_LINKS_FROM_REQUEST=false` always uses the configured address,
-  for proxies that rewrite `Host`.
+  for proxies that rewrite `Host`. Every feed render also records each
+  playlist URL in `hls::SourceIndex` (in memory, newest per `source_key`), and
+  `/stream` fetches through the newest one for the same host and path. A link
+  whose signature has expired keeps working while the feed is still being
+  refreshed here; the block list still checks the URL from the request. A
+  failed fetch logs how long ago the signature expired (seconds only).
 - `/stream` has no auth, since the signed URL is the credential, but only
   accepts https `.m3u8` URLs on `*.podimo.com`. The variant and segment URLs
   in the playlists, and any redirect target, must be https on `*.podimo.com`
-  too. It takes the highest-bandwidth variant, fetches segments with retries,
-  demuxes TS to ADTS and pipes that into ffmpeg's stdin.
+  too. It takes the highest-bandwidth variant, fetches playlists and segments
+  with 3 attempts each (`hls::fetch_bytes`; a 4xx other than 408/429 is not
+  retried), demuxes TS to ADTS and pipes that into ffmpeg's stdin. When Podimo
+  refuses a link for good (usually an expired signature), the answer is 404
+  "Podimo no longer serves this link", not 503.
 - At most 16 `/stream` bodies or file preparations run at once, of any format,
   and at most 4 of them are MP3 encodes. A request that doesn't get a slot
   within 10 s gets 503 with `Retry-After: 30`. HEAD takes no slot.
@@ -150,8 +160,11 @@ of ~10 s MPEG-TS segments with AAC-LC. There is no progressive file upstream.
 - The library (`ENABLE_LIBRARY=true`, requires `LOCAL_CREDENTIALS=true`)
   downloads books to `LIBRARY_DIR/<Author>/<Title>/` in Audiobookshelf's
   layout: `<Title>.mp3`, `cover.jpg`, `metadata.json`, plus our
-  `podimo-state.json`. Downloads interrupted by a restart come back as failed
-  and can be retried from `/library`. It never overwrites or deletes files it
+  `podimo-state.json`. A dropped connection is resumed with a `Range` request
+  on a newly signed URL (starting over if the server answers 200), and fails
+  after 5 attempts in a row without new bytes; an error status fails at once.
+  Downloads interrupted by a restart come back as failed and can be retried
+  from `/library`. It never overwrites or deletes files it
   didn't create. It logs in with `PODIMO_REGION` / `PODIMO_LOCALE`, takes a
   bare UUID on its form as an audiobook, and cuts directory and file names to
   200 bytes (not characters) on a character boundary.
@@ -164,11 +177,19 @@ of ~10 s MPEG-TS segments with AAC-LC. There is no progressive file upstream.
 `tokens` (5 days), `podcasts` (6 h), `audiobook_meta` (6 h), `audiobook_audio`
 (10 min) and `head` (7 days). Entries live in moka and are mirrored to
 `<CACHE_DIR>/<name>/<key>.json`, loaded lazily on first read. Expired entries
-stay on disk: `get` skips them, `get_stale` returns them too. `url_head_info`
-caches only 2xx answers. It retries a 5xx like a timeout or connection error,
+stay on disk for 30 days: `get` skips them, `get_stale` returns them too. A
+background sweep at startup and then daily deletes files that expired more
+than 30 days ago, unparsable files, and `.tmp` files older than an hour. When
+a refresh fails, `/feed` serves the expired listing (`get_podcasts_stale`)
+with a warning; without one, an outage gives 503. `url_head_info` caches
+only 2xx answers. It retries a 5xx like a timeout or connection error,
 but not another error status. When the probe fails it returns the expired
 `head` entry, since a stale size beats a failed probe. Without one, an error
 status gives length `0` (not cached) and no answer at all an error.
+The feed renderers never drop an episode over that: they fall back to the
+expired entry or length `0`, and all probes of one feed together get 20 s
+(`HEAD_PROBE_BUDGET`) before the rest are reported as unknown. An audiobook
+feed does the same instead of answering 500.
 `STORE_TOKENS_ON_DISK=false` keeps tokens in memory only.
 Startup deletes the bincode files that 1.2.0 and earlier left in
 `<CACHE_DIR>/*_cache/`.

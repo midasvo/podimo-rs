@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use crate::podimo::hls::StreamFormat;
-use crate::util::parse_bool_loose;
+use crate::util::is_plausible_authority;
 
 pub type SharedConfig = Arc<Config>;
 
@@ -67,10 +67,12 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
-        Ok(Self {
+        let config = Self {
             hostname: env_or("PODIMO_HOSTNAME", "localhost:12104"),
             bind_host: env_or("PODIMO_BIND_HOST", "127.0.0.1:12104"),
-            protocol: env_or("PODIMO_PROTOCOL", "http"),
+            protocol: env_or("PODIMO_PROTOCOL", "http")
+                .trim()
+                .to_ascii_lowercase(),
 
             http_proxy: env_opt("HTTP_PROXY"),
             zenrows_api: env_opt("ZENROWS_API"),
@@ -83,30 +85,55 @@ impl Config {
                 .unwrap_or_else(|| env_or("CACHE_DIR", "./cache")),
             block_list_file: env_or("BLOCK_LIST_FILE", "./.block-list"),
 
-            debug: env_bool("DEBUG", false),
+            debug: env_bool("DEBUG", false)?,
 
-            local_credentials: env_bool("LOCAL_CREDENTIALS", false),
+            local_credentials: env_bool("LOCAL_CREDENTIALS", false)?,
             podimo_email: env_opt("PODIMO_EMAIL"),
             podimo_password: env_opt("PODIMO_PASSWORD"),
             podimo_region: known_region(env_or("PODIMO_REGION", "nl"))?,
             podimo_locale: known_locale(env_or("PODIMO_LOCALE", "nl-NL"))?,
 
-            store_tokens_on_disk: env_bool("STORE_TOKENS_ON_DISK", true),
-            token_cache_time: env_u64("TOKEN_CACHE_TIME", 3600 * 24 * 5),
-            podcast_cache_time: env_u64("PODCAST_CACHE_TIME", 21_600),
-            head_cache_time: env_u64("HEAD_CACHE_TIME", 7 * 60 * 60 * 24),
-            audiobook_audio_cache_time: env_u64("AUDIOBOOK_AUDIO_CACHE_TIME", 600),
+            store_tokens_on_disk: env_bool("STORE_TOKENS_ON_DISK", true)?,
+            token_cache_time: env_u64("TOKEN_CACHE_TIME", 3600 * 24 * 5)?,
+            podcast_cache_time: env_u64("PODCAST_CACHE_TIME", 21_600)?,
+            head_cache_time: env_u64("HEAD_CACHE_TIME", 7 * 60 * 60 * 24)?,
+            audiobook_audio_cache_time: env_u64("AUDIOBOOK_AUDIO_CACHE_TIME", 600)?,
 
-            enable_library: env_bool("ENABLE_LIBRARY", false),
+            enable_library: env_bool("ENABLE_LIBRARY", false)?,
             library_dir: env_or("LIBRARY_DIR", "./library"),
 
-            public_feeds: env_bool("PUBLIC_FEEDS", false),
+            public_feeds: env_bool("PUBLIC_FEEDS", false)?,
 
             stream_format: env_stream_format()?,
-            stream_links_from_request: env_bool("STREAM_LINKS_FROM_REQUEST", true),
+            stream_links_from_request: env_bool("STREAM_LINKS_FROM_REQUEST", true)?,
 
             graphql_url: env_or("PODIMO_GRAPHQL_URL", "https://podimo.com/graphql"),
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Checks that span several settings or the shape of a value. Like
+    /// `STREAM_FORMAT`, a mistake stops startup instead of quietly changing
+    /// behaviour.
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.local_credentials && (self.podimo_email.is_none() || self.podimo_password.is_none())
+        {
+            anyhow::bail!("LOCAL_CREDENTIALS=true needs PODIMO_EMAIL and PODIMO_PASSWORD");
+        }
+        if self.protocol != "http" && self.protocol != "https" {
+            anyhow::bail!(
+                "PODIMO_PROTOCOL must be `http` or `https`, got `{}`",
+                self.protocol
+            );
+        }
+        if self.hostname.is_empty() || !is_plausible_authority(&self.hostname) {
+            anyhow::bail!(
+                "PODIMO_HOSTNAME must be a host name with an optional port, like `podimo.example.com` or `localhost:12104`, got `{}`",
+                self.hostname
+            );
+        }
+        Ok(())
     }
 
     pub fn into_shared(self) -> SharedConfig {
@@ -160,10 +187,21 @@ fn env_opt(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-fn env_bool(key: &str, default: bool) -> bool {
-    env::var(key)
-        .map(|v| parse_bool_loose(&v))
-        .unwrap_or(default)
+fn env_bool(key: &str, default: bool) -> anyhow::Result<bool> {
+    parse_bool(key, env::var(key).ok().as_deref(), default)
+}
+
+/// `raw` as a boolean for setting `key`; `default` when unset or empty.
+fn parse_bool(key: &str, raw: Option<&str>, default: bool) -> anyhow::Result<bool> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(default),
+        "true" | "1" | "t" | "y" | "yes" | "on" => Ok(true),
+        "false" | "0" | "f" | "n" | "no" | "off" => Ok(false),
+        _ => anyhow::bail!("{key} must be true or false, got `{raw}`"),
+    }
 }
 
 /// Unlike the lenient helpers above, a typo here fails startup: silently
@@ -200,11 +238,30 @@ fn known_locale(value: String) -> anyhow::Result<String> {
     )
 }
 
-fn env_u64(key: &str, default: u64) -> u64 {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+/// Longest cache time accepted: 10 years. moka panics above 1000 years, and
+/// `TtlCache` doubles the value for its idle time.
+const MAX_CACHE_SECONDS: u64 = 10 * 365 * 24 * 3600;
+
+fn env_u64(key: &str, default: u64) -> anyhow::Result<u64> {
+    parse_seconds(key, env::var(key).ok().as_deref(), default)
+}
+
+/// `raw` as seconds for setting `key`; `default` when unset or empty.
+fn parse_seconds(key: &str, raw: Option<&str>, default: u64) -> anyhow::Result<u64> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(default);
+    }
+    let seconds: u64 = trimmed
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{key} must be a whole number of seconds, got `{raw}`"))?;
+    if seconds > MAX_CACHE_SECONDS {
+        anyhow::bail!("{key} must be at most {MAX_CACHE_SECONDS} seconds (10 years), got `{raw}`");
+    }
+    Ok(seconds)
 }
 
 pub const REGIONS: &[(&str, &str)] = &[
@@ -252,5 +309,93 @@ mod tests {
             err.contains("PODIMO_LOCALE") && err.contains("`de_DE`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn seconds_parse_strictly() {
+        assert_eq!(parse_seconds("K", None, 7).unwrap(), 7);
+        assert_eq!(parse_seconds("K", Some(""), 7).unwrap(), 7);
+        assert_eq!(parse_seconds("K", Some(" 60 "), 7).unwrap(), 60);
+        for bad in ["6h", "-1", "1.5", "99999999999"] {
+            let err = parse_seconds("K", Some(bad), 7).unwrap_err().to_string();
+            assert!(err.contains('K'), "{err}");
+        }
+    }
+
+    #[test]
+    fn bools_parse_strictly() {
+        for yes in ["true", "TRUE", "1", "t", "Y", "yes", "On", " on "] {
+            assert!(parse_bool("K", Some(yes), false).unwrap(), "{yes}");
+        }
+        for no in ["false", "False", "0", "F", "n", "NO", "off", " Off "] {
+            assert!(!parse_bool("K", Some(no), true).unwrap(), "{no}");
+        }
+        for default in [true, false] {
+            assert_eq!(parse_bool("K", None, default).unwrap(), default);
+            assert_eq!(parse_bool("K", Some(""), default).unwrap(), default);
+        }
+        let err = parse_bool("K", Some("ture"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains('K'), "{err}");
+    }
+
+    fn valid_config() -> Config {
+        Config {
+            hostname: "localhost:12104".into(),
+            bind_host: "127.0.0.1:12104".into(),
+            protocol: "http".into(),
+            http_proxy: None,
+            zenrows_api: None,
+            scraper_api: None,
+            cache_dir: "./cache".into(),
+            block_list_file: "./.block-list".into(),
+            debug: false,
+            local_credentials: false,
+            podimo_email: None,
+            podimo_password: None,
+            podimo_region: "nl".into(),
+            podimo_locale: "nl-NL".into(),
+            store_tokens_on_disk: false,
+            token_cache_time: 60,
+            podcast_cache_time: 60,
+            head_cache_time: 60,
+            audiobook_audio_cache_time: 60,
+            enable_library: false,
+            library_dir: "./library".into(),
+            public_feeds: false,
+            stream_format: StreamFormat::M4a,
+            stream_links_from_request: true,
+            graphql_url: "https://podimo.com/graphql".into(),
+        }
+    }
+
+    #[test]
+    fn validate_checks_credentials_protocol_and_hostname() {
+        assert!(valid_config().validate().is_ok());
+
+        let mut c = valid_config();
+        c.local_credentials = true;
+        assert!(c.validate().is_err());
+        c.podimo_email = Some("a@b.c".into());
+        assert!(c.validate().is_err());
+        c.podimo_password = Some("pw".into());
+        assert!(c.validate().is_ok());
+
+        let mut c = valid_config();
+        c.protocol = "ftp".into();
+        assert!(c.validate().is_err());
+
+        for bad in ["https://x", "x/", "", "a b"] {
+            let mut c = valid_config();
+            c.hostname = bad.into();
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains("PODIMO_HOSTNAME"), "{err}");
+        }
+        for good in ["localhost:12104", "[::1]:12104", "podimo.example.com"] {
+            let mut c = valid_config();
+            c.hostname = good.into();
+            assert!(c.validate().is_ok(), "{good}");
+        }
     }
 }

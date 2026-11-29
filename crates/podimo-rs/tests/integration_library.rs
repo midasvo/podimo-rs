@@ -4,12 +4,15 @@
 //! the few that need Podimo's API get a wiremock stand-in.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use podimo_rs::library::{LibraryEntry, Status};
 use podimo_rs::{app, config::Config, AppState};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -490,11 +493,26 @@ async fn index_shows_library_link_when_enabled() {
 /// audio query returns an audio URL hosted here too, so nothing in this test
 /// reaches the real Podimo.
 async fn install_retry_upstream_mock(server: &MockServer) {
+    install_upstream_mock_with_audio(
+        server,
+        ResponseTemplate::new(200).set_body_bytes(b"audio-bytes".to_vec()),
+    )
+    .await;
+}
+
+/// `install_retry_upstream_mock` with the given response for the audio file.
+async fn install_upstream_mock_with_audio(server: &MockServer, audio: ResponseTemplate) {
     Mock::given(method("GET"))
         .and(path("/audio.mp3"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"audio-bytes".to_vec()))
+        .respond_with(audio)
         .mount(server)
         .await;
+    install_graphql_mock(server, format!("{}/audio.mp3", server.uri())).await;
+}
+
+/// The GraphQL half of `install_retry_upstream_mock`, plus the cover, with
+/// the short-lived audio query answering `audio_url`.
+async fn install_graphql_mock(server: &MockServer, audio_url: String) {
     Mock::given(method("GET"))
         .and(path("/cover.jpg"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(b"cover-bytes".to_vec()))
@@ -502,7 +520,6 @@ async fn install_retry_upstream_mock(server: &MockServer) {
         .await;
 
     let cover_url = format!("{}/cover.jpg", server.uri());
-    let audio_url = format!("{}/audio.mp3", server.uri());
     Mock::given(method("POST"))
         .and(path("/graphql"))
         .respond_with(move |req: &wiremock::Request| {
@@ -573,17 +590,7 @@ async fn retry_failed_download_completes_against_mock_upstream() {
     assert_eq!(resp.status(), 200, "redirect should resolve to /library");
 
     // The download runs in a spawned background task; poll until it settles.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let entry = loop {
-        let entry = library.get(id).await.unwrap();
-        if !matches!(entry.status, Status::Queued | Status::Downloading) {
-            break entry;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("retry did not finish within 5s (last seen: {entry:?})");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let entry = wait_until_settled(library, id).await;
 
     assert_eq!(entry.status, Status::Done, "unexpected status: {entry:?}");
     assert!(
@@ -684,19 +691,98 @@ async fn retry_button_shown_only_for_failed_entries() {
     handle.abort();
 }
 
-#[tokio::test]
-async fn add_drops_a_cached_token_upstream_rejects() {
-    // Upstream rejects every query, as it would a revoked token. The cached
-    // token must go, so the next attempt logs in again instead of failing
-    // until the token's TTL runs out.
-    let server = MockServer::start().await;
+/// Like `install_retry_upstream_mock`, but the login hands out `fresh-token`
+/// and the audio URL query (and with `meta_needs_fresh_token` the metadata
+/// query too) only works with that token. Any other token gets the GraphQL
+/// error Podimo answers a revoked token with.
+async fn install_token_checking_upstream_mock(
+    server: &MockServer,
+    id: &str,
+    meta_needs_fresh_token: bool,
+) {
+    Mock::given(method("GET"))
+        .and(path("/audio.mp3"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"audio-bytes".to_vec()))
+        .mount(server)
+        .await;
+    let audio_url = format!("{}/audio.mp3", server.uri());
+    let meta = book_meta(id);
     Mock::given(method("POST"))
         .and(path("/graphql"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "errors": [{ "message": "Unauthorized" }]
-        })))
-        .mount(&server)
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let query = body.get("query").and_then(|q| q.as_str()).unwrap_or("");
+            let data = if query.contains("AuthorizationPreregisterUser") {
+                json!({ "tokenWithPreregisterUser": { "token": "preauth-token" } })
+            } else if query.contains("OnboardingQuery") {
+                json!({ "userOnboardingFlow": { "id": "onboarding-id" } })
+            } else if query.contains("AuthorizationAuthorize") {
+                json!({ "tokenWithCredentials": { "token": "fresh-token" } })
+            } else if req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                != Some("fresh-token")
+                && (meta_needs_fresh_token || !query.contains("AudiobookResultsQuery"))
+            {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "errors": [{ "message": "Unauthorized" }]
+                }));
+            } else if query.contains("AudiobookResultsQuery") {
+                meta.clone()
+            } else if query.contains("ShortLivedAudiobookMediaUrlQuery") {
+                json!({ "audiobookAudioById": { "url": audio_url.clone() } })
+            } else {
+                return ResponseTemplate::new(500).set_body_string("unexpected graphql query");
+            };
+            ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+        })
+        .mount(server)
         .await;
+}
+
+/// `audiobookById` data for a book without a cover.
+fn book_meta(id: &str) -> Value {
+    json!({
+        "audiobookById": {
+            "id": id,
+            "title": "A Book",
+            "authorNames": "An Author",
+            "description": "A description.",
+            "duration": 3600,
+            "publisherName": "A Publisher",
+            "yearOfBookPublication": 2024,
+            "authors": [{"name": "An Author"}],
+            "narrators": [{"name": "A Narrator"}],
+            "coverImage": null,
+            "language": { "isoLanguage": "nl" }
+        }
+    })
+}
+
+/// Polls until the entry's download has settled, for at most 5 s.
+async fn wait_for_download(state: &AppState, id: &str) -> LibraryEntry {
+    let library = state.library.as_ref().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let entry = library.get(id).await.unwrap();
+        if !matches!(entry.status, Status::Queued | Status::Downloading) {
+            return entry;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("download did not finish within 5s (last seen: {entry:?})");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn add_replaces_a_cached_token_upstream_rejects() {
+    // The cached token is one Podimo no longer accepts. The add must log in
+    // again and succeed, instead of failing until the token's TTL runs out.
+    let id = "fefa939e-c84d-4c16-8bbf-9575e1379d81";
+    let server = MockServer::start().await;
+    install_token_checking_upstream_mock(&server, id, true).await;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_string_lossy().to_string();
     std::mem::forget(tmp);
@@ -714,19 +800,54 @@ async fn add_drops_a_cached_token_upstream_rejects() {
         .post(format!("http://{addr}/library/add"))
         .form(&[(
             "url_or_id",
-            "https://open.podimo.com/audiobook/fefa939e-c84d-4c16-8bbf-9575e1379d81",
+            format!("https://open.podimo.com/audiobook/{id}").as_str(),
         )])
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    assert!(resp
-        .text()
+    assert_eq!(
+        state.caches.tokens.get(&key).await.as_deref(),
+        Some("fresh-token")
+    );
+    let entry = wait_for_download(&state, id).await;
+    assert_eq!(entry.status, Status::Done, "unexpected status: {entry:?}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_download_logs_in_again_when_the_cached_token_is_rejected() {
+    // The metadata query still takes the old token, so only the download's
+    // audio URL query rejects it: the download itself must log in again.
+    let id = "77778888-9999-0000-1111-222233334444";
+    let server = MockServer::start().await;
+    install_token_checking_upstream_mock(&server, id, false).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    std::mem::forget(tmp);
+    let config = make_test_config_with_graphql_url(dir, format!("{}/graphql", server.uri()));
+    let (addr, handle, state) = boot_with_config(config).await;
+    let key = hex::encode(Sha256::digest(b"a@b.com~pw"));
+    state
+        .caches
+        .tokens
+        .insert(key.clone(), "stale-token".into())
+        .await;
+    let library = state.library.as_ref().unwrap();
+    library.add(sample(id, Status::Failed)).await.unwrap();
+
+    let resp = http_client()
+        .post(format!("http://{addr}/library/{id}/retry"))
+        .send()
         .await
-        .unwrap()
-        .contains("fetch audiobook metadata"));
-    assert_eq!(state.caches.tokens.get(&key).await, None);
-    assert!(state.library.as_ref().unwrap().list().await.is_empty());
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let entry = wait_for_download(&state, id).await;
+    assert_eq!(entry.status, Status::Done, "unexpected status: {entry:?}");
+    assert_eq!(
+        state.caches.tokens.get(&key).await.as_deref(),
+        Some("fresh-token")
+    );
     handle.abort();
 }
 
@@ -757,4 +878,245 @@ async fn add_takes_a_bare_uuid_as_an_audiobook() {
     assert!(!body.contains("looks like a podcast"), "{body}");
     assert!(body.contains("Login failed"), "{body}");
     handle.abort();
+}
+
+/// Polls `id` until it is neither `Queued` nor `Downloading`.
+async fn wait_until_settled(library: &podimo_rs::library::Library, id: &str) -> LibraryEntry {
+    // Generous: the download slots are shared with every other test in this
+    // file that downloads, and resumes back off for 2 s.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let entry = library.get(id).await.unwrap();
+        if !matches!(entry.status, Status::Queued | Status::Downloading) {
+            return entry;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("download did not finish within 30s (last seen: {entry:?})");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn only_two_books_download_at_once() {
+    let server = MockServer::start().await;
+    install_upstream_mock_with_audio(
+        &server,
+        ResponseTemplate::new(200)
+            .set_body_bytes(b"audio-bytes".to_vec())
+            .set_delay(Duration::from_millis(800)),
+    )
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    std::mem::forget(tmp);
+    let config = make_test_config_with_graphql_url(dir, format!("{}/graphql", server.uri()));
+    let (addr, handle, state) = boot_with_config(config).await;
+
+    let library = state.library.as_ref().unwrap();
+    let ids = [
+        "a0000000-0000-0000-0000-000000000001",
+        "a0000000-0000-0000-0000-000000000002",
+        "a0000000-0000-0000-0000-000000000003",
+        "a0000000-0000-0000-0000-000000000004",
+    ];
+    for (n, id) in ids.iter().enumerate() {
+        let mut entry = sample(id, Status::Failed);
+        entry.author = format!("Author {n}");
+        library.add(entry).await.unwrap();
+    }
+    for id in ids {
+        let resp = http_client()
+            .post(format!("http://{addr}/library/{id}/retry"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "redirect should resolve to /library");
+    }
+
+    // Other tests in this file share the two slots, so allow for them.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut saw_queued = false;
+    loop {
+        let entries = library.list().await;
+        let downloading = entries
+            .iter()
+            .filter(|e| e.status == Status::Downloading)
+            .count();
+        assert!(
+            downloading <= 2,
+            "{downloading} downloads at once: {entries:?}"
+        );
+        saw_queued |= entries.iter().any(|e| e.status == Status::Queued);
+        if entries.iter().all(|e| e.status == Status::Done) {
+            break;
+        }
+        assert!(
+            !entries.iter().any(|e| e.status == Status::Failed),
+            "a download failed: {entries:?}"
+        );
+        if tokio::time::Instant::now() >= deadline {
+            panic!("downloads did not finish within 30s: {entries:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_queued, "no entry was ever seen waiting in Queued");
+    handle.abort();
+}
+
+/// An audio body big enough to arrive in several chunks, with no repeats that
+/// could hide bytes written at the wrong offset.
+fn audio_body() -> Vec<u8> {
+    (0..200_000u32).map(|i| (i % 251) as u8).collect()
+}
+
+/// Serves `body` in two halves: the first connection gets the headers for the
+/// whole body but only the first half and is then closed; later connections
+/// must ask for the rest with a Range header and get a 206, or, without
+/// `range_support`, a 200 with the whole body. Returns the address and a
+/// count of the connections served.
+async fn flaky_audio_server(body: Vec<u8>, range_support: bool) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&connections);
+    tokio::spawn(async move {
+        let len = body.len();
+        let half = len / 2;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = socket.read(&mut buf).await.unwrap();
+                assert!(read > 0, "client closed before sending a request");
+                request.extend_from_slice(&buf[..read]);
+            }
+            let request = String::from_utf8_lossy(&request).to_lowercase();
+            let full =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+            if n == 0 {
+                assert!(!request.contains("range:"), "{request}");
+                let head = full;
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&body[..half]).await.unwrap();
+            } else {
+                assert!(
+                    request.contains(&format!("range: bytes={half}-")),
+                    "{request}"
+                );
+                if range_support {
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {half}-{}/{len}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        len - 1,
+                        len - half
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(&body[half..]).await.unwrap();
+                } else {
+                    socket.write_all(full.as_bytes()).await.unwrap();
+                    socket.write_all(&body).await.unwrap();
+                }
+            }
+            let _ = socket.shutdown().await;
+        }
+    });
+    (addr, connections)
+}
+
+/// Boots the app against a GraphQL mock whose audio URL is `audio_url`, seeds
+/// a `Failed` entry and retries it. Returns the settled entry.
+async fn retry_download_from(audio_url: String, server: &MockServer) -> (LibraryEntry, AppState) {
+    install_graphql_mock(server, audio_url).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    std::mem::forget(tmp);
+    let config = make_test_config_with_graphql_url(dir, format!("{}/graphql", server.uri()));
+    let (addr, handle, state) = boot_with_config(config).await;
+
+    let library = state.library.as_ref().unwrap();
+    let id = "b0000000-0000-0000-0000-000000000001";
+    library.add(sample(id, Status::Failed)).await.unwrap();
+    let resp = http_client()
+        .post(format!("http://{addr}/library/{id}/retry"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "redirect should resolve to /library");
+    let entry = wait_until_settled(library, id).await;
+    handle.abort();
+    (entry, state)
+}
+
+#[tokio::test]
+async fn an_interrupted_download_resumes_where_it_stopped() {
+    let body = audio_body();
+    let (audio, connections) = flaky_audio_server(body.clone(), true).await;
+    let server = MockServer::start().await;
+    let (entry, state) = retry_download_from(format!("http://{audio}/audio.mp3"), &server).await;
+
+    assert_eq!(entry.status, Status::Done, "unexpected status: {entry:?}");
+    assert_eq!(entry.audio_size_bytes, Some(body.len() as u64));
+    let library = state.library.as_ref().unwrap();
+    let on_disk = std::fs::read(library.audio_path(&entry)).unwrap();
+    assert!(
+        on_disk == body,
+        "file differs from the source ({} bytes)",
+        on_disk.len()
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    // Each attempt asks Podimo for a newly signed URL.
+    let audio_url_queries = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| String::from_utf8_lossy(&r.body).contains("ShortLivedAudiobookMediaUrlQuery"))
+        .count();
+    assert_eq!(audio_url_queries, 2);
+}
+
+#[tokio::test]
+async fn a_server_without_range_support_restarts_the_download() {
+    let body = audio_body();
+    let (audio, connections) = flaky_audio_server(body.clone(), false).await;
+    let server = MockServer::start().await;
+    let (entry, state) = retry_download_from(format!("http://{audio}/audio.mp3"), &server).await;
+
+    assert_eq!(entry.status, Status::Done, "unexpected status: {entry:?}");
+    let library = state.library.as_ref().unwrap();
+    let on_disk = std::fs::read(library.audio_path(&entry)).unwrap();
+    assert!(
+        on_disk == body,
+        "file differs from the source ({} bytes)",
+        on_disk.len()
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_error_status_is_not_retried() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/audio.mp3"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let (entry, _state) = retry_download_from(format!("{}/audio.mp3", server.uri()), &server).await;
+
+    assert_eq!(entry.status, Status::Failed, "unexpected status: {entry:?}");
+    let error = entry.error.unwrap_or_default();
+    assert!(error.contains("403"), "{error}");
+    let audio_requests = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/audio.mp3")
+        .count();
+    assert_eq!(audio_requests, 1);
 }

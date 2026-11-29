@@ -26,7 +26,7 @@ use serde_json::Value;
 use tokio_util::io::ReaderStream;
 
 use crate::error::AppError;
-use crate::handlers::auth::Authorized;
+use crate::handlers::auth::{ensure_token, Authorized};
 use crate::library::{download, Library, LibraryEntry, Status};
 use crate::podimo::PodimoClient;
 use crate::state::AppState;
@@ -215,7 +215,7 @@ async fn handle_add(State(state): State<AppState>, Form(form): Form<AddForm>) ->
         return render_index_with_error(&state, "Invalid audiobook id format.").await;
     }
 
-    let auth = match library_client(&state).await {
+    let mut auth = match library_client(&state).await {
         Ok(a) => a,
         Err(err) => return render_index_with_error(&state, &err).await,
     };
@@ -223,7 +223,7 @@ async fn handle_add(State(state): State<AppState>, Form(form): Form<AddForm>) ->
     // Fetch metadata synchronously so we can populate the library row before
     // kicking off the (potentially long) audio download. Bail early on a bad
     // id rather than persisting an empty entry.
-    let meta = match fetch_audiobook_meta(&state, &auth, &audiobook_id).await {
+    let meta = match fetch_audiobook_meta(&state, &mut auth, &audiobook_id).await {
         Ok(v) => v,
         Err(err) => return render_index_with_error(&state, &err).await,
     };
@@ -285,16 +285,9 @@ async fn library_client(state: &AppState) -> Result<Authorized, String> {
     let mut client = PodimoClient::new(email, password, &state.config.podimo_region, locale)
         .map_err(|err| format!("Credentials invalid: {err}"))?;
 
-    let cached_token = state.caches.tokens.get(&client.key).await;
-    let token_from_cache = cached_token.is_some();
-    if let Some(token) = cached_token {
-        client.token = Some(token);
-    } else {
-        match client.login(&state.scraper, &state.config).await {
-            Ok(token) => state.caches.tokens.insert(client.key.clone(), token).await,
-            Err(err) => return Err(format!("Login failed: {err}")),
-        }
-    }
+    let token_from_cache = ensure_token(state, &mut client)
+        .await
+        .map_err(|err| format!("Login failed: {err}"))?;
     Ok(Authorized {
         client,
         locale: locale.to_string(),
@@ -307,25 +300,33 @@ async fn library_client(state: &AppState) -> Result<Authorized, String> {
 /// Shared by `handle_add` and `handle_retry`.
 async fn fetch_audiobook_meta(
     state: &AppState,
-    auth: &Authorized,
+    auth: &mut Authorized,
     audiobook_id: &str,
 ) -> Result<Arc<Value>, String> {
-    let result = auth
-        .client
-        .get_audiobook(
-            &state.scraper,
-            &state.config,
-            audiobook_id,
-            &state.caches.audiobook_meta,
-        )
-        .await;
+    let fetch = |client: &PodimoClient| {
+        let client = client.clone();
+        async move {
+            client
+                .get_audiobook(
+                    &state.scraper,
+                    &state.config,
+                    audiobook_id,
+                    &state.caches.audiobook_meta,
+                )
+                .await
+        }
+    };
+    let mut result = fetch(&auth.client).await;
+    if let Err(err) = &result {
+        // A cached token upstream no longer takes: log in again, retry once.
+        if auth.relogin_after(state, err).await {
+            result = fetch(&auth.client).await;
+        }
+    }
     match result {
         Ok(meta) => Ok(meta),
         Err(err) if err.is_not_found() => Err("Audiobook not found upstream.".to_string()),
-        Err(err) => {
-            auth.forget_token_after(state, &err).await;
-            Err(format!("Couldn't fetch audiobook metadata: {err}"))
-        }
+        Err(err) => Err(format!("Couldn't fetch audiobook metadata: {err}")),
     }
 }
 
@@ -357,11 +358,11 @@ async fn handle_retry(State(state): State<AppState>, Path(id): Path<String>) -> 
         return Redirect::to("/library").into_response();
     }
 
-    let auth = match library_client(&state).await {
+    let mut auth = match library_client(&state).await {
         Ok(a) => a,
         Err(err) => return render_index_with_error(&state, &err).await,
     };
-    let meta = match fetch_audiobook_meta(&state, &auth, &id).await {
+    let meta = match fetch_audiobook_meta(&state, &mut auth, &id).await {
         Ok(v) => v,
         Err(err) => return render_index_with_error(&state, &err).await,
     };
@@ -540,7 +541,7 @@ fn build_entry(audiobook_id: &str, meta: &Value) -> anyhow::Result<LibraryEntry>
         .or_else(|| collect_names(book.get("authors")))
         .unwrap_or_default();
     let narrators = collect_names(book.get("narrators")).unwrap_or_default();
-    let duration_seconds = book.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+    let duration_seconds = crate::util::duration_seconds(book.get("duration"));
     let publisher = book
         .get("publisherName")
         .and_then(|v| v.as_str())
