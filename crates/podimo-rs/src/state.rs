@@ -7,6 +7,7 @@ use reqwest::Client;
 
 use crate::blocklist::BlockList;
 use crate::cache::Caches;
+use crate::checks::Checks;
 use crate::config::Config;
 use crate::episode_files::EpisodeFiles;
 use crate::keyed_locks::KeyedLocks;
@@ -29,6 +30,10 @@ pub struct AppState {
     /// requests with 404 when this is `None`. Public so integration tests can
     /// seed entries directly without driving the HTTP `/library/add` flow.
     pub library: Option<Library>,
+    /// `Some` when `ENABLE_CHECKS=true` and `LOCAL_CREDENTIALS=true`; the
+    /// `/checks` routes answer 404 otherwise. Public so integration tests
+    /// can seed shows and results.
+    pub checks: Option<Checks>,
     /// Newest signed playlist URL per episode source (see `hls::SourceIndex`).
     pub(crate) sources: SourceIndex,
     /// Lets one request at a time log in to an account or fetch a listing,
@@ -81,6 +86,20 @@ impl AppState {
             None
         };
 
+        let checks = if config.enable_checks {
+            if !config.local_credentials {
+                tracing::warn!(
+                    target: "podimo::checks",
+                    "ENABLE_CHECKS=true requires LOCAL_CREDENTIALS=true — disabling checks."
+                );
+                None
+            } else {
+                Some(Checks::load(&config.checks_file).await)
+            }
+        } else {
+            None
+        };
+
         let episode_files = EpisodeFiles::new()?;
         tracing::debug!(
             target: "podimo",
@@ -96,6 +115,7 @@ impl AppState {
             templates: Templates::new(),
             episode_files,
             library,
+            checks,
             sources: SourceIndex::new(),
             locks: KeyedLocks::default(),
         })

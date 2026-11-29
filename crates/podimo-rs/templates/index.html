@@ -105,11 +105,18 @@
   <input class="primary" type="submit" value="Create RSS URL &rarr;" />
 </form>
 
-{% if library_enabled %}
+{% if library_enabled or checks_enabled %}
 <p class="deck" style="margin-top: 2.5rem;">
+  {% if library_enabled %}
   Prefer to download books directly to disk? Visit your
   <a href="/library">audiobook library &rarr;</a>
-  &middot; or check <a href="/setup">setup &amp; diagnostics &rarr;</a>
+  &middot;
+  {% endif %}
+  {% if checks_enabled %}
+  {% if library_enabled %}see{% else %}See{% endif %} whether your <a href="/checks">shows still work &rarr;</a>
+  &middot;
+  {% endif %}
+  or check <a href="/setup">setup &amp; diagnostics &rarr;</a>
 </p>
 {% else %}
 <p class="deck" style="margin-top: 2.5rem;">

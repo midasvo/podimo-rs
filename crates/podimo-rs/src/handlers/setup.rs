@@ -58,6 +58,8 @@ struct SetupCtx<'a> {
     /// Reason `LOCAL_CREDENTIALS=true` matters, surfaced inline.
     requires_local_credentials: bool,
     local_credentials_on: bool,
+    /// Whether `/checks` is on, for the link to it.
+    checks_enabled: bool,
 }
 
 #[derive(Serialize)]
@@ -143,6 +145,7 @@ async fn render_with(
         test_result,
         requires_local_credentials: state.config.enable_library && !state.config.local_credentials,
         local_credentials_on: state.config.local_credentials,
+        checks_enabled: state.checks.is_some(),
     };
     match state.templates.render("setup.html", &ctx) {
         Ok(body) => Html(body).into_response(),

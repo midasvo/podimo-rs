@@ -27,6 +27,8 @@ impl Templates {
             .expect("library.html embedded");
         env.add_template("setup.html", include_str!("../templates/setup.html"))
             .expect("setup.html embedded");
+        env.add_template("checks.html", include_str!("../templates/checks.html"))
+            .expect("checks.html embedded");
         Self { env: Arc::new(env) }
     }
 

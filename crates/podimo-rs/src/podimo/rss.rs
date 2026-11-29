@@ -509,7 +509,7 @@ async fn build_item(
 
 /// Returns `(Option<url>, duration_seconds)` from an episode object. The URL
 /// may be an HLS playlist; `build_item` routes those through `/stream`.
-fn extract_audio_url(episode: &Value) -> (Option<String>, i64) {
+pub(crate) fn extract_audio_url(episode: &Value) -> (Option<String>, i64) {
     let audio = episode.get("audio");
     let url = audio
         .and_then(|a| a.get("url"))

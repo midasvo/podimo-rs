@@ -1,9 +1,10 @@
 //! Podimo-to-RSS proxy library: [`app`] builds the Axum router, [`AppState`]
-//! is the shared state, and the `cache`/`config`/`podimo`/`telemetry` modules
+//! is the shared state, and the `cache`/`checks`/`config`/`podimo`/`telemetry` modules
 //! are exposed for the binary and integration tests.
 
 pub(crate) mod blocklist;
 pub mod cache;
+pub mod checks;
 pub mod config;
 pub(crate) mod episode_files;
 pub(crate) mod error;
@@ -30,6 +31,7 @@ pub async fn app(state: AppState) -> anyhow::Result<Router> {
         .merge(handlers::audiobook::router())
         .merge(handlers::library::router())
         .merge(handlers::setup::router())
+        .merge(handlers::checks::router())
         .merge(handlers::stream::router())
         .fallback(handlers::not_found::fallback)
         .layer(axum::middleware::from_fn_with_state(
@@ -39,6 +41,17 @@ pub async fn app(state: AppState) -> anyhow::Result<Router> {
         .with_state(state);
 
     Ok(router)
+}
+
+/// Start the scheduled show checks (see `checks`): every `CHECK_INTERVAL`
+/// seconds, the first a minute after startup. Does nothing when checks are
+/// off or `CHECK_INTERVAL=0`.
+pub fn spawn_checks(state: &AppState) {
+    if state.checks.is_none() || state.config.check_interval == 0 {
+        return;
+    }
+    let interval = std::time::Duration::from_secs(state.config.check_interval);
+    tokio::spawn(checks::schedule(state.clone(), interval));
 }
 
 /// Serve `app` on `listener` until `shutdown` resolves, then give open
