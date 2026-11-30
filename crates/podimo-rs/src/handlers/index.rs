@@ -24,6 +24,7 @@ struct IndexCtx<'a> {
     regions: &'a [(&'a str, &'a str)],
     need_credentials: bool,
     library_enabled: bool,
+    checks_enabled: bool,
 }
 
 #[derive(Serialize)]
@@ -42,6 +43,7 @@ fn render_with_error(state: &AppState, error: &str) -> Response {
         regions: REGIONS,
         need_credentials: !state.config.local_credentials,
         library_enabled: state.library.is_some(),
+        checks_enabled: state.checks.is_some(),
     };
     match state.templates.render("index.html", &ctx) {
         Ok(body) => Html(body).into_response(),

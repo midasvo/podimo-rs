@@ -319,6 +319,30 @@ pub async fn resolve_segments(client: &Client, src: &Url) -> Result<Vec<Url>, Hl
     Ok(segments)
 }
 
+/// Whether the episode behind `src` still plays, without fetching all of it:
+/// resolves the playlists, then fetches and demuxes the first segment.
+/// Returns the number of segments and the size of the first one in bytes.
+/// Takes no stream slot and starts no ffmpeg; for `/checks`.
+pub async fn probe(client: &Client, src: &Url) -> Result<(usize, usize), HlsError> {
+    let segments = resolve_segments(client, src).await?;
+    probe_segments(client, &segments).await
+}
+
+/// The part of [`probe`] after the playlists, apart so the tests can point it
+/// at a mock server: `resolve_segments` only accepts Podimo's hosts.
+async fn probe_segments(client: &Client, segments: &[Url]) -> Result<(usize, usize), HlsError> {
+    let first = segments
+        .first()
+        .ok_or_else(|| HlsError::Unsupported("media playlist has no segments".into()))?;
+    let segment = fetch_segment(client, first, FETCH_TIMEOUT).await?;
+    let mut audio = Vec::with_capacity(segment.len());
+    TsDemuxer::default().push(&segment, &mut audio)?;
+    if audio.is_empty() {
+        return Err(HlsError::Demux("segment without audio"));
+    }
+    Ok((segments.len(), segment.len()))
+}
+
 /// For a master playlist, the URL of the highest-`BANDWIDTH` variant; `None`
 /// when `text` is already a media playlist.
 pub fn select_variant(text: &str, base: &Url) -> Result<Option<Url>, HlsError> {
@@ -1199,6 +1223,28 @@ mod tests {
         assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), [1, 2, 3]);
         let err = stream.next().await.unwrap().unwrap_err();
         assert!(matches!(err, HlsError::Demux(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn probe_counts_segments_and_reads_the_first() {
+        let first = valid_segment();
+        let (server, url) = segment_server(first.clone(), Vec::new()).await;
+        let segments = vec![url.clone(), url.join("/other.ts").unwrap(), url];
+        let (count, size) = probe_segments(&Client::new(), &segments).await.unwrap();
+        assert_eq!((count, size), (3, first.len()));
+        // Only the first segment is fetched.
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn probe_fails_on_a_segment_without_audio() {
+        let no_audio = [pat(), pmt(STREAM_TYPE_ADTS_AAC)].concat();
+        let (_server, url) = segment_server(no_audio.clone(), no_audio).await;
+        let err = probe_segments(&Client::new(), &[url]).await.unwrap_err();
+        assert!(
+            matches!(err, HlsError::Demux("segment without audio")),
+            "{err}"
+        );
     }
 
     #[tokio::test]

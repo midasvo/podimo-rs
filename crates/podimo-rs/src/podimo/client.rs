@@ -245,6 +245,43 @@ impl PodimoClient {
             }
         }
 
+        let (result, exhausted) = self
+            .fetch_pages(scraper, config, podcast_id, pages_wanted)
+            .await?;
+        let arc = Arc::new(result);
+        let cache_key = match pages_key {
+            Some(key) if !exhausted => key,
+            _ => all_key,
+        };
+        podcast_cache.insert(cache_key, Arc::clone(&arc)).await;
+        Ok(arc)
+    }
+
+    /// The listing straight from Podimo, paged like [`Self::get_podcasts`]
+    /// but without reading or writing any cache. For `/checks`, which must
+    /// find out whether Podimo still answers, not whether we remember it.
+    pub async fn fetch_podcasts(
+        &self,
+        scraper: &Client,
+        config: &Config,
+        podcast_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Value, ClientError> {
+        let pages_wanted = limit.map(|n| n.div_ceil(PAGE_MAX));
+        self.fetch_pages(scraper, config, podcast_id, pages_wanted)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// The paging loop behind both: the payload, and true when the show ran
+    /// out (false when `pages_wanted` stopped it).
+    async fn fetch_pages(
+        &self,
+        scraper: &Client,
+        config: &Config,
+        podcast_id: &str,
+        pages_wanted: Option<usize>,
+    ) -> Result<(Value, bool), ClientError> {
         let token = self
             .token
             .as_deref()
@@ -363,13 +400,7 @@ impl PodimoClient {
         };
 
         let result = full.ok_or_else(|| ClientError::Upstream("no episodes returned".into()))?;
-        let arc = Arc::new(result);
-        let cache_key = match pages_key {
-            Some(key) if !exhausted => key,
-            _ => all_key,
-        };
-        podcast_cache.insert(cache_key, Arc::clone(&arc)).await;
-        Ok(arc)
+        Ok((result, exhausted))
     }
 
     /// The cached listing for `podcast_id`, even when it has expired. For when
@@ -683,6 +714,9 @@ mod tests {
             audiobook_audio_cache_time: 60,
             enable_library: false,
             library_dir: "./library".into(),
+            enable_checks: false,
+            check_interval: 3600,
+            checks_file: "./cache/checks.json".into(),
             public_feeds: false,
             stream_format: StreamFormat::M4a,
             stream_links_from_request: true,

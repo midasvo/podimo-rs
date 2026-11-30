@@ -26,7 +26,7 @@ use serde_json::Value;
 use tokio_util::io::ReaderStream;
 
 use crate::error::AppError;
-use crate::handlers::auth::{ensure_token, Authorized};
+use crate::handlers::auth::{local_client, Authorized};
 use crate::library::{download, Library, LibraryEntry, Status};
 use crate::podimo::PodimoClient;
 use crate::state::AppState;
@@ -215,7 +215,7 @@ async fn handle_add(State(state): State<AppState>, Form(form): Form<AddForm>) ->
         return render_index_with_error(&state, "Invalid audiobook id format.").await;
     }
 
-    let mut auth = match library_client(&state).await {
+    let mut auth = match local_client(&state).await {
         Ok(a) => a,
         Err(err) => return render_index_with_error(&state, &err).await,
     };
@@ -263,36 +263,6 @@ async fn handle_add(State(state): State<AppState>, Form(form): Form<AddForm>) ->
     });
 
     Redirect::to("/library").into_response()
-}
-
-/// Build a logged-in `PodimoClient` from the single-user library's env
-/// credentials (`PODIMO_EMAIL` / `PODIMO_PASSWORD`), reusing a cached token
-/// when we have one. Shared by `handle_add` and `handle_retry`; the error is
-/// the message to show on the page.
-async fn library_client(state: &AppState) -> Result<Authorized, String> {
-    let email = state
-        .config
-        .podimo_email
-        .as_deref()
-        .ok_or_else(|| "PODIMO_EMAIL is unset — library cannot fetch books.".to_string())?;
-    let password = state
-        .config
-        .podimo_password
-        .as_deref()
-        .ok_or_else(|| "PODIMO_PASSWORD is unset — library cannot fetch books.".to_string())?;
-
-    let locale = &state.config.podimo_locale;
-    let mut client = PodimoClient::new(email, password, &state.config.podimo_region, locale)
-        .map_err(|err| format!("Credentials invalid: {err}"))?;
-
-    let token_from_cache = ensure_token(state, &mut client)
-        .await
-        .map_err(|err| format!("Login failed: {err}"))?;
-    Ok(Authorized {
-        client,
-        locale: locale.to_string(),
-        token_from_cache,
-    })
 }
 
 /// Fetch `audiobookById` metadata for `audiobook_id`, translating client
@@ -358,7 +328,7 @@ async fn handle_retry(State(state): State<AppState>, Path(id): Path<String>) -> 
         return Redirect::to("/library").into_response();
     }
 
-    let mut auth = match library_client(&state).await {
+    let mut auth = match local_client(&state).await {
         Ok(a) => a,
         Err(err) => return render_index_with_error(&state, &err).await,
     };

@@ -1,0 +1,286 @@
+{% extends "base.html" %}
+
+{% block head %}
+{% if any_running %}<meta http-equiv="refresh" content="3" />{% endif %}
+{% endblock %}
+
+{% block body %}
+<style>
+  .checks-add {
+    display: grid;
+    gap: 0.65rem;
+    border: 1px solid var(--rule);
+    background: var(--paper-2);
+    padding: 1rem 1.15rem;
+    border-radius: 2px;
+    box-shadow: var(--shadow);
+    margin: 0 0 2rem;
+  }
+  .checks-add label {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.72rem;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: var(--ink-mute);
+  }
+  .checks-add .row {
+    display: flex;
+    gap: 0.75rem;
+    align-items: stretch;
+    flex-wrap: wrap;
+  }
+  .checks-add input[type="text"] {
+    flex: 1 1 18rem;
+    min-width: 0;
+  }
+  .checks-add button {
+    flex: 0 0 auto;
+    width: auto;
+    min-width: 8.5rem;
+  }
+  .checks-meta-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin: 1.5rem 0 1rem;
+  }
+  .checks-meta-row a {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.78rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--ink-mute);
+    text-decoration: none;
+    border-bottom: 1px dashed var(--rule);
+    padding-bottom: 0.1rem;
+  }
+  .checks-meta-row a:hover { color: var(--accent); border-color: var(--accent); }
+  .checks-empty {
+    font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Charter, Georgia, serif;
+    font-style: italic;
+    color: var(--ink-soft);
+    text-align: center;
+    padding: 2.5rem 1rem;
+    border-top: 1px dashed var(--rule);
+    border-bottom: 1px dashed var(--rule);
+  }
+  .checks-table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  .checks-table th {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.68rem;
+    font-weight: normal;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--ink-mute);
+    text-align: left;
+    padding: 0.4rem 0.5rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  .checks-table td {
+    padding: 0.6rem 0.5rem;
+    border-bottom: 1px dashed var(--rule);
+    vertical-align: top;
+  }
+  .checks-table .name {
+    font-family: "Iowan Old Style", "Palatino Linotype", Charter, Georgia, serif;
+    font-weight: 600;
+    color: var(--ink);
+    word-break: break-word;
+  }
+  .checks-table .name.id {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-weight: normal;
+    font-size: 0.82rem;
+  }
+  .checks-table .meta {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.72rem;
+    letter-spacing: 0.06em;
+    color: var(--ink-mute);
+  }
+  .checks-table .err {
+    font-family: "Iowan Old Style", "Palatino Linotype", Charter, Georgia, serif;
+    font-style: italic;
+    font-size: 0.88rem;
+    color: var(--accent);
+    word-break: break-word;
+  }
+  .checks-table details summary {
+    cursor: pointer;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.72rem;
+    color: var(--ink-mute);
+  }
+  .checks-table ol {
+    margin: 0.35rem 0 0 1.1rem;
+    padding: 0;
+    font-size: 0.85rem;
+    color: var(--ink-soft);
+  }
+  .badge {
+    display: inline-block;
+    padding: 0.1rem 0.5rem;
+    border-radius: 999px;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.7rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .badge.ok { background: color-mix(in srgb, #2c8a4a 30%, transparent); color: #2c8a4a; }
+  .badge.failed { background: color-mix(in srgb, var(--accent) 40%, transparent); color: var(--accent); }
+  .badge.running { background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--accent); }
+  .badge.unknown { background: color-mix(in srgb, var(--ink-mute) 25%, transparent); color: var(--ink-soft); }
+  .checks-table .actions {
+    display: flex;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+  .checks-table .actions form { display: inline; }
+  .checks-table .actions button,
+  .checks-run-all button {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.72rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    padding: 0.32rem 0.65rem;
+    border: 1px solid var(--rule);
+    border-radius: 2px;
+    background: var(--field-bg);
+    color: var(--ink);
+    cursor: pointer;
+    width: auto;
+  }
+  .checks-table .actions button.danger:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .checks-run-all { display: inline; }
+  .checks-footer {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.75rem;
+    color: var(--ink-mute);
+    margin-top: 1.25rem;
+  }
+</style>
+
+<h1 class="headline">Checks<br /><em>do your shows still work?</em></h1>
+
+<p class="deck">
+  Add a show by URL or UUID. Each check logs in, fetches the newest episodes
+  straight from Podimo, renders the feed and tries the newest episode's
+  audio, without using any cache, so a show that broke shows up here before
+  your podcast app quietly stops updating.
+</p>
+
+{% if error %}
+<div class="error" role="alert">
+  <span class="tag">Error</span>
+  <span class="msg">{{ error }}</span>
+</div>
+{% endif %}
+
+<form class="checks-add" action="/checks/add" method="post" autocomplete="off">
+  <label for="podcast">Show URL or UUID</label>
+  <div class="row">
+    <input
+      type="text"
+      required
+      name="podcast"
+      id="podcast"
+      placeholder="https://open.podimo.com/podcast/&hellip;"
+      spellcheck="false"
+      autocapitalize="off"
+      autocorrect="off"
+    />
+    <button type="submit" class="primary">Add and check &rarr;</button>
+  </div>
+</form>
+
+<div class="checks-meta-row">
+  <span class="brand"><span class="dot" aria-hidden="true"></span>&nbsp;{{ shows | length }} of {{ max_shows }} shows</span>
+  <span>
+    {% if shows | length > 0 %}
+    <form class="checks-run-all" action="/checks/run" method="post">
+      <button type="submit">Check all now</button>
+    </form>
+    &nbsp;
+    {% endif %}
+    <a href="/setup" style="margin-right: 1.25rem;">Setup &amp; diagnostics</a>
+    <a href="/">&larr; Home</a>
+  </span>
+</div>
+
+{% if shows | length == 0 %}
+<div class="checks-empty">
+  No shows yet. Paste a show URL above to start.
+</div>
+{% else %}
+<table class="checks-table">
+  <thead>
+    <tr>
+      <th>Show</th>
+      <th>Status</th>
+      <th>Last check</th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for show in shows %}
+    <tr>
+      <td>
+        <div class="name{% if not show.has_title %} id{% endif %}">{{ show.name }}</div>
+        {% if show.has_title %}<div class="meta">{{ show.id }}</div>{% endif %}
+      </td>
+      <td>
+        <span class="badge {{ show.status }}">{{ show.status_label }}</span>
+        {% if show.failed_step %}
+        <div class="err">{{ show.failed_step }}: {{ show.failed_detail }}</div>
+        {% endif %}
+        {% if show.consecutive_failures > 1 %}
+        <div class="meta">failed {{ show.consecutive_failures }} times in a row</div>
+        {% endif %}
+      </td>
+      <td>
+        <div class="meta">
+          {% if show.checked_ago %}checked {{ show.checked_ago }}{% else %}not checked yet{% endif %}
+        </div>
+        {% if show.last_ok_ago %}<div class="meta">last OK {{ show.last_ok_ago }}</div>{% endif %}
+        {% if show.steps | length > 0 %}
+        <details>
+          <summary>steps</summary>
+          <ol>
+            {% for step in show.steps %}
+            <li>{% if step.ok %}&#10003;{% else %}&#10007;{% endif %} <strong>{{ step.name }}</strong>: {{ step.detail }} <span class="meta">({{ step.elapsed_ms }} ms)</span></li>
+            {% endfor %}
+          </ol>
+        </details>
+        {% endif %}
+      </td>
+      <td>
+        <div class="actions">
+          <form action="/checks/{{ show.id }}/run" method="post">
+            <button type="submit">Check now</button>
+          </form>
+          <form action="/checks/{{ show.id }}/remove" method="post">
+            <button type="submit" class="danger">Remove</button>
+          </form>
+        </div>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+<p class="checks-footer">
+  Schedule: {{ schedule }} (<code>CHECK_INTERVAL</code>); a show is checked
+  at most once a minute. For a monitor:
+  <a href="/checks.json">/checks.json</a> answers 503 while a show fails.
+</p>
+{% endblock %}

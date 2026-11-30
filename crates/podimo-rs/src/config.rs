@@ -48,6 +48,15 @@ pub struct Config {
     /// Where downloaded audiobooks are stored when the library is enabled.
     pub library_dir: String,
 
+    /// Enables `/checks`, which tests chosen shows against Podimo. Requires
+    /// `LOCAL_CREDENTIALS=true`: a scheduled check has no request to take
+    /// credentials from.
+    pub enable_checks: bool,
+    /// Seconds between scheduled check runs; `0` means on demand only.
+    pub check_interval: u64,
+    /// Where the checked shows and their last results are stored.
+    pub checks_file: String,
+
     pub public_feeds: bool,
 
     /// Format the feed links HLS episodes as: `m4a` (default; Podimo's AAC
@@ -67,6 +76,11 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
+        let cache_dir = std::path::PathBuf::from(env_or("CACHE_DIR", "./cache"))
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.to_str().map(String::from))
+            .unwrap_or_else(|| env_or("CACHE_DIR", "./cache"));
         let config = Self {
             hostname: env_or("PODIMO_HOSTNAME", "localhost:12104"),
             bind_host: env_or("PODIMO_BIND_HOST", "127.0.0.1:12104"),
@@ -78,11 +92,8 @@ impl Config {
             zenrows_api: env_opt("ZENROWS_API"),
             scraper_api: env_opt("SCRAPER_API"),
 
-            cache_dir: std::path::PathBuf::from(env_or("CACHE_DIR", "./cache"))
-                .canonicalize()
-                .ok()
-                .and_then(|p| p.to_str().map(String::from))
-                .unwrap_or_else(|| env_or("CACHE_DIR", "./cache")),
+            checks_file: checks_file(env_opt("CHECKS_FILE").as_deref(), &cache_dir),
+            cache_dir,
             block_list_file: env_or("BLOCK_LIST_FILE", "./.block-list"),
 
             debug: env_bool("DEBUG", false)?,
@@ -101,6 +112,9 @@ impl Config {
 
             enable_library: env_bool("ENABLE_LIBRARY", false)?,
             library_dir: env_or("LIBRARY_DIR", "./library"),
+
+            enable_checks: env_bool("ENABLE_CHECKS", false)?,
+            check_interval: env_u64("CHECK_INTERVAL", 3600)?,
 
             public_feeds: env_bool("PUBLIC_FEEDS", false)?,
 
@@ -133,6 +147,14 @@ impl Config {
                 self.hostname
             );
         }
+        // Under a minute is almost certainly a typo for minutes, and would
+        // log in to Podimo more often than any podcatcher does.
+        if (1..60).contains(&self.check_interval) {
+            anyhow::bail!(
+                "CHECK_INTERVAL must be 0 or at least 60 seconds, got `{}`",
+                self.check_interval
+            );
+        }
         Ok(())
     }
 
@@ -143,12 +165,13 @@ impl Config {
     pub fn log_startup(&self) {
         tracing::info!(
             target: "podimo",
-            "podimo-rs starting up (version {}, bind: {}, protocol: {}, format: {}, library: {})",
+            "podimo-rs starting up (version {}, bind: {}, protocol: {}, format: {}, library: {}, checks: {})",
             env!("CARGO_PKG_VERSION"),
             self.bind_host,
             self.protocol,
             self.stream_format.extension(),
             self.enable_library,
+            self.enable_checks,
         );
         if !self.debug {
             return;
@@ -176,6 +199,23 @@ impl Config {
         if self.enable_library {
             tracing::debug!(target: "podimo", "LIBRARY_DIR: {}", self.library_dir);
         }
+        tracing::debug!(target: "podimo", "ENABLE_CHECKS: {}", self.enable_checks);
+        if self.enable_checks {
+            tracing::debug!(target: "podimo", "CHECK_INTERVAL: {} sec", self.check_interval);
+            tracing::debug!(target: "podimo", "CHECKS_FILE: {}", self.checks_file);
+        }
+    }
+}
+
+/// `CHECKS_FILE`, or `checks.json` in the root of `cache_dir`. The cache
+/// sweep only walks the per-cache subdirectories, so it never deletes it.
+fn checks_file(raw: Option<&str>, cache_dir: &str) -> String {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(path) => path.to_string(),
+        None => std::path::Path::new(cache_dir)
+            .join("checks.json")
+            .to_string_lossy()
+            .into_owned(),
     }
 }
 
@@ -363,11 +403,47 @@ mod tests {
             audiobook_audio_cache_time: 60,
             enable_library: false,
             library_dir: "./library".into(),
+            enable_checks: false,
+            check_interval: 3600,
+            checks_file: "./cache/checks.json".into(),
             public_feeds: false,
             stream_format: StreamFormat::M4a,
             stream_links_from_request: true,
             graphql_url: "https://podimo.com/graphql".into(),
         }
+    }
+
+    #[test]
+    fn check_interval_zero_is_allowed() {
+        let mut c = valid_config();
+        c.check_interval = 0;
+        assert!(c.validate().is_ok());
+        c.check_interval = 60;
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn check_interval_below_a_minute_is_rejected() {
+        for bad in [1, 30, 59] {
+            let mut c = valid_config();
+            c.check_interval = bad;
+            let err = c.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("CHECK_INTERVAL must be 0 or at least 60 seconds"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_file_defaults_into_cache_dir() {
+        let default = checks_file(None, "/data/cache");
+        assert_eq!(
+            std::path::Path::new(&default),
+            std::path::Path::new("/data/cache").join("checks.json")
+        );
+        assert_eq!(checks_file(Some("  "), "/c"), checks_file(None, "/c"));
+        assert_eq!(checks_file(Some("/x/checks.json"), "/c"), "/x/checks.json");
     }
 
     #[test]

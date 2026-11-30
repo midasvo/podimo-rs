@@ -50,6 +50,7 @@ services:
 | `/audiobook/<audiobook-id>.xml` | Audiobook as a feed with one episode. |
 | `/stream/…/<episode-id>.m4a` or `.mp3` | Episode audio (the feed links here). |
 | `/library` | Optional audiobook library (see configuration). |
+| `/checks`, `/checks.json` | Optional checks that your shows still work (see below). |
 | `/healthz` | Health check. |
 
 Podimo streams episode audio as HLS, which podcast apps can't download. The
@@ -94,6 +95,9 @@ need:
 | `CACHE_DIR` | `./cache` | Cached login tokens and episode lists. |
 | `SCRAPER_API`, `ZENROWS_API`, `HTTP_PROXY` | – | Proxy for Podimo's API. Needed when Cloudflare blocks your IP, which is common from data centers. |
 | `ENABLE_LIBRARY` | `false` | Download audiobooks to `LIBRARY_DIR` in an Audiobookshelf-compatible layout. Requires `LOCAL_CREDENTIALS=true`. |
+| `ENABLE_CHECKS` | `false` | The `/checks` page, which tests whether your shows still work. Requires `LOCAL_CREDENTIALS=true`. |
+| `CHECK_INTERVAL` | `3600` | Seconds between scheduled checks; `0` checks on demand only. Otherwise at least `60`. |
+| `CHECKS_FILE` | `<CACHE_DIR>/checks.json` | Where the checked shows and their last results are kept. |
 | `DEBUG` | `false` | Logs podimo-rs's debug messages, and every setting at startup. |
 | `RUST_LOG` | – | Log filter ([`EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax) replacing the defaults. hyper, reqwest, h2 and rustls stay at `warn` unless it names them. |
 
@@ -111,6 +115,22 @@ To take feeds offline, list podcast IDs in a `.block-list` file; matching feeds
 return `410 Gone`, whatever the case or percent-encoding of the URL. Episode
 links that podcatchers already have keep working unless you list their episode
 IDs too (see [`.block-list.example`](.block-list.example)).
+
+## Checks
+
+A feed can keep working from the cache for hours, or days during an outage,
+after Podimo stopped answering for a show, so a broken show usually shows up as
+a podcast app that quietly stops updating. With `ENABLE_CHECKS=true` (and
+`LOCAL_CREDENTIALS=true`), `/checks` lets you add up to 20 shows by URL or ID
+and check them on demand and every `CHECK_INTERVAL` seconds, the first time a
+minute after startup. A check logs in, fetches the newest five episodes from
+Podimo, renders and parses the feed, and tries the newest episode's audio (for
+HLS the playlist and its first segment). It uses none of the caches and stops
+at the first step that fails; a show is checked at most once a minute.
+
+`/checks.json` answers `503` while any show's last check failed and `200`
+otherwise, so a monitor such as Uptime Kuma can watch one URL. `/healthz` is
+not affected: a failing show never makes Docker restart the container.
 
 ## Development
 

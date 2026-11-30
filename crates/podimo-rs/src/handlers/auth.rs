@@ -98,6 +98,37 @@ pub(crate) async fn ensure_token(
     Ok(false)
 }
 
+/// A logged-in client for the env credentials (`PODIMO_EMAIL` /
+/// `PODIMO_PASSWORD`, `PODIMO_REGION` / `PODIMO_LOCALE`), reusing a cached
+/// token when there is one. For the single-user features, the library and
+/// `/checks`, which have no request to take credentials from. The error is a
+/// message to show on their page.
+pub(crate) async fn local_client(state: &AppState) -> Result<Authorized, String> {
+    let email = state
+        .config
+        .podimo_email
+        .as_deref()
+        .ok_or_else(|| "PODIMO_EMAIL is unset — cannot log in to Podimo.".to_string())?;
+    let password = state
+        .config
+        .podimo_password
+        .as_deref()
+        .ok_or_else(|| "PODIMO_PASSWORD is unset — cannot log in to Podimo.".to_string())?;
+
+    let locale = &state.config.podimo_locale;
+    let mut client = PodimoClient::new(email, password, &state.config.podimo_region, locale)
+        .map_err(|err| format!("Credentials invalid: {err}"))?;
+
+    let token_from_cache = ensure_token(state, &mut client)
+        .await
+        .map_err(|err| format!("Login failed: {err}"))?;
+    Ok(Authorized {
+        client,
+        locale: locale.to_string(),
+        token_from_cache,
+    })
+}
+
 /// 401 with a body that helps the user re-craft a correct Basic-auth URL.
 /// Lives here (rather than in `error.rs`) because the body depends on
 /// `AppState`'s hostname, which `IntoResponse` doesn't see.

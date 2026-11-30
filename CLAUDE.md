@@ -47,6 +47,7 @@ Docker and GitHub Actions updates.
 | `GET /stream/<episode_id>.aac?src=…` (legacy, kept for stored URLs) | `handlers/stream.rs` |
 | `GET, POST /` (form that builds feed URLs) | `handlers/index.rs` |
 | `/library/*`, `/setup` (opt-in audiobook library; `/setup/test-path` needs `LOCAL_CREDENTIALS=true`) | `handlers/library.rs`, `handlers/setup.rs` |
+| `GET /checks`, `GET /checks.json`, `POST /checks/add`, `/checks/run`, `/checks/<id>/run`, `/checks/<id>/remove` (opt-in show checks) | `handlers/checks.rs` |
 | `GET /healthz` | `handlers/healthz.rs` |
 
 `middleware.rs` adds CORS and `Cache-Control: max-age=900` to 2xx GET/HEAD
@@ -67,6 +68,7 @@ crates/podimo-rs/src/
   podimo/head.rs      HEAD probe for the size of non-HLS enclosures
   episode_files.rs    finished M4A episodes in a temp dir, one preparation per episode
   library/            audiobook downloads and on-disk layout
+  checks.rs           show checks: the list in CHECKS_FILE, one check, the schedule
   cache.rs            TtlCache: moka in memory, JSON files on disk
   util.rs             helpers: auth parsing, request_base_url, amp_arg, …
 crates/podimo-rs/templates/   HTML, embedded with include_str!
@@ -172,6 +174,32 @@ of ~10 s MPEG-TS segments with AAC-LC. There is no progressive file upstream.
   (`POST /setup/test-path`, and the `LIBRARY_DIR` check on the page) writes a
   file and has no auth, so it only runs with `LOCAL_CREDENTIALS=true`.
 
+## Checks
+
+- `/checks` (`ENABLE_CHECKS=true`, requires `LOCAL_CREDENTIALS=true`, else
+  every route is 404) holds up to 20 podcasts, added by UUID or show URL
+  (audiobooks are refused). The list and each show's last result live in
+  `CHECKS_FILE` (`<CACHE_DIR>/checks.json`, which the cache sweep doesn't
+  touch), written whole through a temp file and a rename. An unreadable file
+  is an empty list, overwritten on the next change.
+- `checks::run_check` runs `login` (`auth::local_client`, shared with the
+  library), `listing` (`PodimoClient::fetch_podcasts`, 5 episodes, with one
+  re-login on a rejected token), `feed` (`podcasts_to_rss` with
+  `PODIMO_PROTOCOL://PODIMO_HOSTNAME`, parsed back with `rss::Channel`) and
+  `audio` (HLS: `hls::probe`, the playlists and the first segment demuxed,
+  no ffmpeg or stream slot; else one HEAD), stopping at the first failure,
+  45 s in all. It reads and writes neither the `podcasts` nor the `head`
+  cache: the feed step renders with a throwaway head cache seeded with
+  unknown sizes and a throwaway `SourceIndex`. Every step `detail` goes
+  through `checks::clean_detail` (no query strings, nothing with an `@`, 200
+  characters), since it ends up on an unauthenticated page.
+- `run_one` skips a show that is running or was checked under 60 s ago;
+  `run_all` checks one show after the other, 2 s apart, one run at a time.
+  `spawn_checks` (called from `main`) runs `run_all` 60 s after startup, then
+  every `CHECK_INTERVAL` seconds (`0`: on demand only).
+- `/checks.json` is `{"status": "ok" | "failing" | "unknown", "shows": […]}`,
+  503 when a show's last check failed. `/healthz` doesn't look at checks.
+
 ## Caches
 
 `tokens` (5 days), `podcasts` (6 h), `audiobook_meta` (6 h), `audiobook_audio`
@@ -201,8 +229,8 @@ Lines are `LEVEL | timestamp | message`, or JSON with `PODIMO_LOG_JSON=true`.
 DEBUG with `DEBUG=true`, and other crates at WARN (INFO with `DEBUG=true`).
 `RUST_LOG` replaces that, but hyper, reqwest, h2 and rustls stay at WARN unless
 it names one of them: at DEBUG they log every pooled connection.
-`middleware.rs` logs each request except `/healthz` (5xx at ERROR, 4xx at
-WARN), with the `/stream` token masked, and a streamed `/stream` body logs
+`middleware.rs` logs each request except `/healthz` and `/checks.json`, which
+monitors poll (5xx at ERROR, 4xx at WARN), with the `/stream` token masked, and a streamed `/stream` body logs
 whether it finished, failed upstream or lost its client.
 
 ## Gotchas

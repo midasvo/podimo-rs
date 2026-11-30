@@ -31,6 +31,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(target: "podimo", "listening on {}", listener.local_addr()?);
 
     let state = AppState::new(config).await?;
+    podimo_rs::spawn_checks(&state);
     let app = app(state).await?;
 
     // Returning from `main` drops the tokio runtime, which cancels the
