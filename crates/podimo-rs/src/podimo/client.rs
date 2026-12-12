@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::cache::{Hit, TtlCache};
 use crate::config::Config;
-use crate::util::{generate_headers, is_correct_email, random_flyer_id, token_key};
+use crate::util::{generate_headers, is_correct_email, token_key};
 
 /// Episodes per `podcastEpisodes` page.
 const PAGE_MAX: usize = 100;
@@ -68,8 +68,6 @@ pub struct PodimoClient {
     pub locale: String,
     pub key: String,
     pub token: Option<String>,
-    preauth_token: Option<String>,
-    prereg_id: Option<String>,
 }
 
 impl PodimoClient {
@@ -102,33 +100,23 @@ impl PodimoClient {
             locale: locale.to_string(),
             key: token_key(username, password),
             token: None,
-            preauth_token: None,
-            prereg_id: None,
         })
     }
 
-    /// Three-step login dance: pre-register → onboarding → authorize. Returns
-    /// the bearer token to use on subsequent requests.
+    /// Sign in directly: Podimo no longer permits guest pre-registration.
+    /// Returns the bearer token to use on subsequent requests.
     pub async fn login(
         &mut self,
         scraper: &Client,
         config: &Config,
     ) -> Result<String, ClientError> {
-        self.get_preregister_token(scraper, config).await?;
-        self.get_onboarding_id(scraper, config).await?;
-
-        let preauth = self.preauth_token.as_deref().ok_or_else(|| {
-            ClientError::Upstream("preauth token missing after pre-register".into())
-        })?;
-
-        let headers = generate_headers(Some(preauth), &self.locale);
+        let headers = generate_headers(None, &self.locale);
         let query = r#"
-            query AuthorizationAuthorize($email: String!, $password: String!, $locale: String!, $preregisterId: String) {
+            query AuthorizationAuthorize($email: String!, $password: String!, $locale: String) {
                 tokenWithCredentials(
                     email: $email
                     password: $password
                     locale: $locale
-                    preregisterId: $preregisterId
                 ) {
                     token
                 }
@@ -138,7 +126,6 @@ impl PodimoClient {
             "email": self.username,
             "password": self.password,
             "locale": self.locale,
-            "preregisterId": self.prereg_id,
         });
         let result = post_graphql(scraper, config, &headers, query, &variables)
             .await
@@ -154,64 +141,6 @@ impl PodimoClient {
             .to_string();
         self.token = Some(token.clone());
         Ok(token)
-    }
-
-    async fn get_preregister_token(
-        &mut self,
-        scraper: &Client,
-        config: &Config,
-    ) -> Result<(), ClientError> {
-        let headers = generate_headers(None, &self.locale);
-        let query = r#"
-            query AuthorizationPreregisterUser($locale: String!, $referenceUser: String, $countryCode: String, $appsFlyerId: String) {
-                tokenWithPreregisterUser(
-                    locale: $locale
-                    referenceUser: $referenceUser
-                    countryCode: $countryCode
-                    source: MOBILE
-                    appsFlyerId: $appsFlyerId
-                    currentCountry: $countryCode
-                ) {
-                    token
-                }
-            }
-        "#;
-        let variables = json!({
-            "locale": self.locale,
-            "countryCode": self.region,
-            "appsFlyerId": random_flyer_id(),
-        });
-        let result = post_graphql(scraper, config, &headers, query, &variables).await?;
-        let token = get_str(&result, &["tokenWithPreregisterUser", "token"])
-            .ok_or_else(|| ClientError::Upstream("no tokenWithPreregisterUser".into()))?
-            .to_string();
-        self.preauth_token = Some(token);
-        Ok(())
-    }
-
-    async fn get_onboarding_id(
-        &mut self,
-        scraper: &Client,
-        config: &Config,
-    ) -> Result<(), ClientError> {
-        let preauth = self.preauth_token.as_deref().ok_or_else(|| {
-            ClientError::Upstream("preauth token missing before onboarding".into())
-        })?;
-        let headers = generate_headers(Some(preauth), &self.locale);
-        let query = r#"
-            query OnboardingQuery {
-                userOnboardingFlow {
-                    id
-                }
-            }
-        "#;
-        let variables = json!({ "locale": self.locale, "countryCode": self.region, "appsFlyerId": random_flyer_id() });
-        let result = post_graphql(scraper, config, &headers, query, &variables).await?;
-        let id = get_str(&result, &["userOnboardingFlow", "id"])
-            .ok_or_else(|| ClientError::Upstream("no userOnboardingFlow.id".into()))?
-            .to_string();
-        self.prereg_id = Some(id);
-        Ok(())
     }
 
     /// Page through `podcastEpisodes`, newest first, and return the payload.
@@ -720,11 +649,79 @@ mod tests {
             public_feeds: false,
             stream_format: StreamFormat::M4a,
             stream_links_from_request: true,
-            graphql_url: "https://podimo.com/graphql".into(),
+            graphql_url: "https://graphql.pdm-gateway.com/graphql".into(),
         }
     }
 
-    const ENCODED_GRAPHQL_URL: &str = "url=https%3A%2F%2Fpodimo.com%2Fgraphql";
+
+    #[tokio::test]
+    async fn login_uses_credentials_without_guest_registration() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "tokenWithCredentials": { "token": "user-token" } }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut cfg = config(None, None);
+        cfg.graphql_url = format!("{}/graphql", server.uri());
+        let mut client = PodimoClient::new("a@b.c", "pw", "nl", "nl-NL").unwrap();
+        let token = client.login(&Client::new(), &cfg).await.unwrap();
+        assert_eq!(token, "user-token");
+        assert_eq!(client.token.as_deref(), Some("user-token"));
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(!request.headers.contains_key("authorization"));
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let query = body["query"].as_str().unwrap();
+        assert!(query.contains("tokenWithCredentials"));
+        assert!(!query.contains("preregister"));
+        assert!(!query.contains("Onboarding"));
+        assert_eq!(body["variables"], json!({
+            "email": "a@b.c", "password": "pw", "locale": "nl-NL"
+        }));
+    }
+
+    #[tokio::test]
+    async fn direct_login_preserves_error_classification() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (status, body, invalid_credentials) in [
+            (200, json!({"errors": [{"message": "Invalid credentials"}]}), true),
+            (401, json!({}), true),
+            (403, json!({}), false),
+            (200, json!({"data": {"tokenWithCredentials": null}}), true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/graphql"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut cfg = config(None, None);
+            cfg.graphql_url = format!("{}/graphql", server.uri());
+            let mut client = PodimoClient::new("a@b.c", "pw", "nl", "nl-NL").unwrap();
+            let err = client.login(&Client::new(), &cfg).await.unwrap_err();
+            if invalid_credentials {
+                assert!(matches!(err, ClientError::InvalidCredentials(_)));
+            } else {
+                assert!(matches!(err, ClientError::Upstream(_)));
+            }
+            assert!(client.token.is_none());
+        }
+    }
+
+    const ENCODED_GRAPHQL_URL: &str = "url=https%3A%2F%2Fgraphql.pdm-gateway.com%2Fgraphql";
 
     #[test]
     fn zenrows_is_asked_to_pass_our_headers_on() {
@@ -750,7 +747,7 @@ mod tests {
     fn without_a_proxy_key_requests_go_straight_to_podimo() {
         assert_eq!(
             graphql_request_url(&config(None, None)),
-            "https://podimo.com/graphql"
+            "https://graphql.pdm-gateway.com/graphql"
         );
     }
 
