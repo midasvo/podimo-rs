@@ -121,7 +121,10 @@ impl Config {
             stream_format: env_stream_format()?,
             stream_links_from_request: env_bool("STREAM_LINKS_FROM_REQUEST", true)?,
 
-            graphql_url: env_or("PODIMO_GRAPHQL_URL", "https://graphql.pdm-gateway.com/graphql"),
+            graphql_url: env_or(
+                "PODIMO_GRAPHQL_URL",
+                "https://graphql.pdm-gateway.com/graphql",
+            ),
         };
         config.validate()?;
         Ok(config)
