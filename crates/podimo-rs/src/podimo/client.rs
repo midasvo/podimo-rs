@@ -653,7 +653,6 @@ mod tests {
         }
     }
 
-
     #[tokio::test]
     async fn login_uses_credentials_without_guest_registration() {
         use wiremock::matchers::{method, path};
@@ -685,9 +684,12 @@ mod tests {
         assert!(query.contains("tokenWithCredentials"));
         assert!(!query.contains("preregister"));
         assert!(!query.contains("Onboarding"));
-        assert_eq!(body["variables"], json!({
-            "email": "a@b.c", "password": "pw", "locale": "nl-NL"
-        }));
+        assert_eq!(
+            body["variables"],
+            json!({
+                "email": "a@b.c", "password": "pw", "locale": "nl-NL"
+            })
+        );
     }
 
     #[tokio::test]
