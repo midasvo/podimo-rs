@@ -698,7 +698,11 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         for (status, body, invalid_credentials) in [
-            (200, json!({"errors": [{"message": "Invalid credentials"}]}), true),
+            (
+                200,
+                json!({"errors": [{"message": "Invalid credentials"}]}),
+                true,
+            ),
             (401, json!({}), true),
             (403, json!({}), false),
             (200, json!({"data": {"tokenWithCredentials": null}}), true),
