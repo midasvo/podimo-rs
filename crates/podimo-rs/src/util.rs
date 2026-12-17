@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 
 use once_cell::sync::Lazy;
-use rand::distr::{Distribution, Uniform};
 use rand::seq::IteratorRandom;
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -150,15 +149,6 @@ pub(crate) fn random_hex_id(length: usize) -> String {
             )
         })
         .collect()
-}
-
-pub(crate) fn random_flyer_id() -> String {
-    let mut rng = rand::rng();
-    let dist =
-        Uniform::try_from(1_000_000_000_000_u64..=9_999_999_999_999_u64).expect("range not empty");
-    let a = dist.sample(&mut rng);
-    let b = dist.sample(&mut rng);
-    format!("{a}-{b}")
 }
 
 pub(crate) fn token_key(username: &str, password: &str) -> String {
@@ -561,16 +551,5 @@ mod tests {
         let base = token_key("user@example.com", "hunter2");
         assert_ne!(token_key("other@example.com", "hunter2"), base);
         assert_ne!(token_key("user@example.com", "different"), base);
-    }
-
-    #[test]
-    fn random_flyer_id_format() {
-        let s = random_flyer_id();
-        let parts: Vec<&str> = s.split('-').collect();
-        assert_eq!(parts.len(), 2);
-        for p in parts {
-            assert_eq!(p.len(), 13);
-            assert!(p.chars().all(|c| c.is_ascii_digit()));
-        }
     }
 }

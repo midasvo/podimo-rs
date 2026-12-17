@@ -1,7 +1,7 @@
 //! End-to-end feed-flow tests with a mocked Podimo GraphQL upstream.
 //!
-//! Wiremock stands in for `https://podimo.com/graphql`; the head cache is
-//! pre-populated so no episode-media HEAD probe goes out.
+//! Wiremock stands in for `https://graphql.pdm-gateway.com/graphql`; the
+//! head cache is pre-populated so no episode-media HEAD probe goes out.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1170,7 +1170,7 @@ async fn a_wrong_password_is_tried_once() {
 }
 
 #[tokio::test]
-async fn local_credentials_log_in_with_the_configured_region_and_locale() {
+async fn local_credentials_log_in_with_the_configured_locale() {
     let server = MockServer::start().await;
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let record = Arc::clone(&seen);
@@ -1181,12 +1181,12 @@ async fn local_credentials_log_in_with_the_configured_region_and_locale() {
             if body["query"]
                 .as_str()
                 .unwrap_or("")
-                .contains("AuthorizationPreregisterUser")
+                .contains("AuthorizationAuthorize")
             {
                 let locale = req.headers.get("user-locale").and_then(|v| v.to_str().ok());
                 record.lock().unwrap().push(format!(
                     "{} {}",
-                    body["variables"]["countryCode"].as_str().unwrap_or("?"),
+                    body["variables"]["locale"].as_str().unwrap_or("?"),
                     locale.unwrap_or("?"),
                 ));
             }
@@ -1224,6 +1224,6 @@ async fn local_credentials_log_in_with_the_configured_region_and_locale() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    assert_eq!(*seen.lock().unwrap(), ["de de-DE"]);
+    assert_eq!(*seen.lock().unwrap(), ["de-DE de-DE"]);
     handle.abort();
 }
