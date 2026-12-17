@@ -85,8 +85,9 @@ crates/podimo-rs/tests/       integration tests; Podimo is mocked with wiremock
    ID and checks the block list (a listed token anywhere in the
    percent-decoded URL, in any case, gives `410`). `/stream` checks it too,
    against the episode id and playlist URL.
-2. `PodimoClient::login` does three GraphQL calls; the token is cached under
-   `sha256(user~pass)`. A GraphQL error on the login query itself is a wrong
+2. `PodimoClient::login` is one `tokenWithCredentials` call (Podimo dropped
+   guest pre-registration, so the region isn't sent); the token is cached
+   under `sha256(user~pass)`. A GraphQL error on the login query itself is a wrong
    email or password: 401. When a query with a cached token fails with HTTP
    401 or a GraphQL error other than not-found, the token is dropped and the
    request logs in again and retries once (`Authorized::relogin_after`; library
