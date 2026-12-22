@@ -39,7 +39,7 @@ minijinja = { version = "3", features = ["serde"] }
 
 # RSS
 rss = { version = "2", features = ["validation"] }
-quick-xml = "0.42"
+quick-xml = "0.43"
 
 # Caching
 moka = { version = "0.12", features = ["future", "sync"] }
